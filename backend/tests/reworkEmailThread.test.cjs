@@ -1,4 +1,7 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const test = require("node:test");
 const materialService = require("../services/materialService");
 const db = require("../config/connection");
@@ -455,6 +458,8 @@ test("assertReworkEmailContent trims the subject, keeps the body, ignores APP", 
             // The body keeps the editor's own layout — a trailing newline is
             // formatting, not whitespace to eat.
             emailBody: "Kepada Yth. Approver,\n\nMohon direview.\n",
+            // No image was attached, so there is nothing to embed.
+            emailAttachments: [],
         }
     );
 
@@ -562,7 +567,10 @@ test("sendReworkApproverEmail records a SENT row and reports sent:true", async (
     assert.equal(sent[0].subject, "Review request [VMS#1000000810]");
     assert.equal(sent[0].to, "approver@kpn-corp.com");
     assert.equal(sent[0].text, "Mohon direview.");
+    // No image, no CC: the mail stays the plain-text mail it always was.
     assert.equal(sent[0].html, undefined);
+    assert.equal(sent[0].cc, undefined);
+    assert.equal(sent[0].attachments, undefined);
 
     assert.equal(client.inserts.length, 1);
     assert.deepEqual(client.inserts[0], [
@@ -576,7 +584,355 @@ test("sendReworkApproverEmail records a SENT row and reports sent:true", async (
         "MDM-01",
         "SENT",
         null,
+        null,
+        "[]",
     ]);
+});
+
+test("sendReworkApproverEmail copies the CC list and embeds the images", async () => {
+    const client = fakePgClient();
+    const sent = [];
+    const transport = {
+        sendMail: async message => {
+            sent.push(message);
+            return { messageId: "<vms-2@kpndomain.com>" };
+        },
+    };
+
+    const notify = await reworkEmailSender.sendReworkApproverEmail(
+        client,
+        {
+            requestKind: "SINGLE",
+            requestId: 810,
+            requestNo: "1000000810",
+            subject: "Review request [VMS#1000000810]",
+            body: "Mohon direview.\n  - ukuran <M10> & panjang",
+            toEmail: "approver@kpn-corp.com",
+            toUserId: "APP-07",
+            sentByUserId: "MDM-01",
+            ccEmails: [
+                "mdm.one@kpn-corp.com",
+                // The recipient does not need his own copy, in any casing.
+                "Approver@KPN-corp.com",
+                "MDM.ONE@kpn-corp.com",
+                "not-an-address",
+                "",
+                null,
+                "agung@kpn-corp.com",
+            ],
+            attachments: [
+                {
+                    name: "foto 1.png",
+                    path: "attachments/comments/2026-11-30/1_foto_1.png",
+                    absolutePath: "/srv/public/attachments/comments/2026-11-30/1_foto_1.png",
+                },
+                {
+                    name: 'spec "A".jpg',
+                    path: "attachments/comments/2026-11-30/2_spec.jpg",
+                    absolutePath: "/srv/public/attachments/comments/2026-11-30/2_spec.jpg",
+                },
+            ],
+        },
+        { transport }
+    );
+
+    assert.deepEqual(notify, { via: "EMAIL", sent: true });
+    assert.deepEqual(sent[0].cc, ["mdm.one@kpn-corp.com", "agung@kpn-corp.com"]);
+
+    // The plain-text part is untouched; the html part is the same text,
+    // escaped, with one <img> per image.
+    assert.equal(sent[0].text, "Mohon direview.\n  - ukuran <M10> & panjang");
+    assert.match(sent[0].html, /Mohon direview\.<br>/);
+    assert.match(sent[0].html, /&lt;M10&gt; &amp; panjang/);
+    assert.doesNotMatch(sent[0].html, /<M10>/);
+    assert.match(sent[0].html, /src="cid:vms-rework-image-1@vms"/);
+    assert.match(sent[0].html, /src="cid:vms-rework-image-2@vms"/);
+    assert.match(sent[0].html, /alt="spec &quot;A&quot;\.jpg"/);
+
+    assert.deepEqual(sent[0].attachments, [
+        {
+            filename: "foto 1.png",
+            path: "/srv/public/attachments/comments/2026-11-30/1_foto_1.png",
+            cid: "vms-rework-image-1@vms",
+        },
+        {
+            filename: 'spec "A".jpg',
+            path: "/srv/public/attachments/comments/2026-11-30/2_spec.jpg",
+            cid: "vms-rework-image-2@vms",
+        },
+    ]);
+
+    // The thread row records who was copied and what was embedded — but never
+    // the server's own filesystem path.
+    assert.equal(client.inserts[0][10], "mdm.one@kpn-corp.com, agung@kpn-corp.com");
+    assert.deepEqual(JSON.parse(client.inserts[0][11]), [
+        { name: "foto 1.png", path: "attachments/comments/2026-11-30/1_foto_1.png" },
+        { name: 'spec "A".jpg', path: "attachments/comments/2026-11-30/2_spec.jpg" },
+    ]);
+});
+
+test("sendReworkApproverEmail still anchors the thread before the CC migration", async () => {
+    const inserts = [];
+    const client = {
+        query: async (queryText, params = []) => {
+            if (/cc_emails/.test(queryText)) {
+                throw Object.assign(
+                    new Error('column "cc_emails" of relation "mat_rework_email" does not exist'),
+                    { code: "42703" }
+                );
+            }
+            inserts.push(params);
+            return { rows: [{ id: 777 }], rowCount: 1 };
+        },
+    };
+
+    const notify = await reworkEmailSender.sendReworkApproverEmail(
+        client,
+        {
+            requestKind: "SINGLE",
+            requestId: 810,
+            requestNo: "1000000810",
+            subject: "Review request",
+            body: "Mohon direview.",
+            toEmail: "approver@kpn-corp.com",
+            toUserId: "APP-07",
+            sentByUserId: "MDM-01",
+            ccEmails: ["mdm.one@kpn-corp.com"],
+        },
+        { transport: { sendMail: async () => ({ messageId: "<vms-3@kpndomain.com>" }) } }
+    );
+
+    assert.deepEqual(notify, { via: "EMAIL", sent: true });
+    // The original ten columns, so the approver's reply still has a row to
+    // thread on.
+    assert.equal(inserts.length, 1);
+    assert.equal(inserts[0].length, 10);
+    assert.equal(inserts[0][2], "<vms-3@kpndomain.com>");
+    assert.equal(inserts[0][8], "SENT");
+});
+
+test("normalizeCcEmails accepts the comma separated shape an env var arrives in", () => {
+    assert.deepEqual(
+        reworkEmailSender.normalizeCcEmails(
+            " agung@kpn-corp.com ; wildan@kpn-corp.com,,AGUNG@kpn-corp.com",
+            "approver@kpn-corp.com"
+        ),
+        ["agung@kpn-corp.com", "wildan@kpn-corp.com"]
+    );
+    assert.deepEqual(reworkEmailSender.normalizeCcEmails(null), []);
+    assert.deepEqual(reworkEmailSender.normalizeCcEmails(undefined, "a@b.co"), []);
+});
+
+// ---------------------------------------------------------------------------
+// Attachment validation: a path in a request body is input, and this endpoint
+// mails whatever it points at to an address the caller picked.
+// ---------------------------------------------------------------------------
+
+const withAttachmentRoot = run => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vms-rework-mail-"));
+    const dir = path.join(root, "attachments", "comments", "2026-11-30");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "1764470000000_foto.png"), "png-bytes");
+    fs.writeFileSync(path.join(dir, "1764470000001_spec.JPG"), "jpg-bytes");
+    fs.writeFileSync(path.join(root, "secret.env"), "PGPASSWORD=hunter2");
+
+    try {
+        return run(root);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+};
+
+test("normalizeReworkEmailAttachments resolves uploaded comment images", () => {
+    withAttachmentRoot(root => {
+        const attachments = materialService.normalizeReworkEmailAttachments(
+            [
+                {
+                    name: "foto\r\n/../lapangan.png",
+                    path: "attachments/comments/2026-11-30/1764470000000_foto.png",
+                },
+                // The alias the upload endpoint's own response uses.
+                {
+                    fileName: "",
+                    filePath: "/attachments/comments/2026-11-30/1764470000001_spec.JPG",
+                },
+                // The same image twice is embedded once.
+                { path: "attachments/comments/2026-11-30/1764470000000_foto.png" },
+            ],
+            "SINGLE_REQUEST",
+            { attachmentRoot: root }
+        );
+
+        assert.deepEqual(attachments, [
+            {
+                name: "foto .. lapangan.png",
+                path: "attachments/comments/2026-11-30/1764470000000_foto.png",
+                absolutePath: path.join(
+                    root,
+                    "attachments/comments/2026-11-30/1764470000000_foto.png"
+                ),
+            },
+            {
+                // No usable name: the stored file name stands in.
+                name: "1764470000001_spec.JPG",
+                path: "attachments/comments/2026-11-30/1764470000001_spec.JPG",
+                absolutePath: path.join(
+                    root,
+                    "attachments/comments/2026-11-30/1764470000001_spec.JPG"
+                ),
+            },
+        ]);
+
+        assert.deepEqual(
+            materialService.normalizeReworkEmailAttachments(null, "SINGLE_REQUEST", {
+                attachmentRoot: root,
+            }),
+            []
+        );
+    });
+});
+
+test("normalizeReworkEmailAttachments refuses anything that is not an uploaded image", () => {
+    withAttachmentRoot(root => {
+        const rejected = [
+            "not-a-list",
+            [{ path: "secret.env" }],
+            [{ path: "../secret.env" }],
+            [{ path: "attachments/comments/2026-11-30/../../../secret.env" }],
+            [{ path: "attachments/comments/2026-11-30/..%2F..%2Fsecret.env" }],
+            [{ path: "attachments/requests/2026-11-30/1764470000000_foto.png" }],
+            [{ path: "attachments/comments/2026-11-30/missing.png" }],
+            [{ path: "attachments/comments/2026-11-30/1764470000000_foto.png.exe" }],
+            [{ path: path.join(root, "secret.env") }],
+            [{ name: "no path" }],
+            [null],
+            Array.from({ length: 11 }, () => ({
+                path: "attachments/comments/2026-11-30/1764470000000_foto.png",
+            })),
+        ];
+
+        for (const value of rejected) {
+            assert.throws(
+                () =>
+                    materialService.normalizeReworkEmailAttachments(
+                        value,
+                        "MASS_REQUEST",
+                        { attachmentRoot: root }
+                    ),
+                error => {
+                    assert.equal(error.statusCode, 400);
+                    assert.equal(
+                        error.code,
+                        "MASS_REQUEST_REWORK_EMAIL_ATTACHMENT_INVALID"
+                    );
+                    assert.equal(error.errors[0].fieldKey, "emailAttachments");
+                    return true;
+                },
+                `expected ${JSON.stringify(value)} to be rejected`
+            );
+        }
+    });
+});
+
+test("assertReworkEmailContent validates attachments only on the EMAIL channel", () => {
+    withAttachmentRoot(root => {
+        const content = materialService.assertReworkEmailContent(
+            "EMAIL",
+            {
+                emailSubject: "Review",
+                emailBody: "Mohon direview.",
+                emailAttachments: [
+                    {
+                        name: "foto.png",
+                        path: "attachments/comments/2026-11-30/1764470000000_foto.png",
+                    },
+                ],
+            },
+            "SINGLE_REQUEST",
+            { attachmentRoot: root }
+        );
+
+        assert.equal(content.emailAttachments.length, 1);
+        assert.equal(content.emailAttachments[0].name, "foto.png");
+
+        // APP sends no mail, so a stray list is ignored rather than judged.
+        assert.equal(
+            materialService.assertReworkEmailContent(
+                "APP",
+                { emailAttachments: [{ path: "../secret.env" }] },
+                "SINGLE_REQUEST",
+                { attachmentRoot: root }
+            ),
+            null
+        );
+    });
+});
+
+// ---------------------------------------------------------------------------
+// CC list: the Master Data team plus REWORK_EMAIL_CC.
+// ---------------------------------------------------------------------------
+
+test("resolveReworkEmailCcRecipients copies Master Data and REWORK_EMAIL_CC", async () => {
+    const originalCc = process.env.REWORK_EMAIL_CC;
+    process.env.REWORK_EMAIL_CC = "agung@kpn-corp.com, wildan@kpn-corp.com";
+
+    try {
+        const queries = [];
+        const emails = await materialService.resolveReworkEmailCcRecipients({
+            query: async (queryText, params = []) => {
+                queries.push({ queryText, params });
+                return {
+                    rows: [
+                        { user_id: "MDM-01", email: "mdm.one@kpn-corp.com" },
+                        // An account with no address on file is simply skipped.
+                        { user_id: "MDM-02", email: null },
+                        { user_id: "MDM-03", email: " mdm.three@kpn-corp.com " },
+                    ],
+                };
+            },
+        });
+
+        assert.match(queries[0].queryText, /mst_page_access/);
+        assert.match(queries[0].queryText, /is_active = true/);
+        assert.deepEqual(queries[0].params, ["MDM_MATERIAL"]);
+        assert.deepEqual(emails, [
+            "mdm.one@kpn-corp.com",
+            "mdm.three@kpn-corp.com",
+            "agung@kpn-corp.com",
+            "wildan@kpn-corp.com",
+        ]);
+    } finally {
+        if (originalCc === undefined) {
+            delete process.env.REWORK_EMAIL_CC;
+        } else {
+            process.env.REWORK_EMAIL_CC = originalCc;
+        }
+    }
+});
+
+test("resolveReworkEmailCcRecipients never rejects when the lookup fails", async () => {
+    const originalCc = process.env.REWORK_EMAIL_CC;
+    const originalError = console.error;
+    process.env.REWORK_EMAIL_CC = "agung@kpn-corp.com";
+    console.error = () => {};
+
+    try {
+        const emails = await materialService.resolveReworkEmailCcRecipients({
+            query: async () => {
+                throw new Error("connection terminated");
+            },
+        });
+
+        // Post-commit: a dead lookup costs the CC line, never the mail.
+        assert.deepEqual(emails, ["agung@kpn-corp.com"]);
+    } finally {
+        console.error = originalError;
+        if (originalCc === undefined) {
+            delete process.env.REWORK_EMAIL_CC;
+        } else {
+            process.env.REWORK_EMAIL_CC = originalCc;
+        }
+    }
 });
 
 test("sendReworkApproverEmail records a FAILED row and never throws", async () => {
@@ -734,6 +1090,17 @@ const connectSingleChainStub = queryLog => async () => ({
             };
         }
 
+        // The Master Data team, as the rework mail's CC list reads it.
+        if (/mst_page_access/i.test(queryText) && /group_names/.test(queryText)) {
+            return {
+                rows: [
+                    { user_id: "MDM-01", email: "mdm.one@kpn-corp.com" },
+                    { user_id: "MDM-02", email: "mdm.two@kpn-corp.com" },
+                ],
+                rowCount: 2,
+            };
+        }
+
         if (/mst_page_access/i.test(queryText)) {
             return { rows: [{ exists: 1 }], rowCount: 1 };
         }
@@ -779,6 +1146,9 @@ test("requestSingleRequestRework mails the picked recipient and changes nothing 
     const originalSend = reworkEmailSender.sendReworkApproverEmail;
     const queryLog = [];
     const sendCalls = [];
+
+    const originalCc = process.env.REWORK_EMAIL_CC;
+    process.env.REWORK_EMAIL_CC = "agung@kpn-corp.com";
 
     db.connect = connectSingleChainStub(queryLog);
     reworkEmailSender.sendReworkApproverEmail = async (client, ctx) => {
@@ -829,10 +1199,22 @@ test("requestSingleRequestRework mails the picked recipient and changes nothing 
             toEmail: "app-07@kpn-corp.com",
             toUserId: "APP-07",
             sentByUserId: "MDM-01",
+            // The Master Data team is copied, then the fixed addresses.
+            ccEmails: [
+                "mdm.one@kpn-corp.com",
+                "mdm.two@kpn-corp.com",
+                "agung@kpn-corp.com",
+            ],
+            attachments: [],
         });
     } finally {
         db.connect = originalConnect;
         reworkEmailSender.sendReworkApproverEmail = originalSend;
+        if (originalCc === undefined) {
+            delete process.env.REWORK_EMAIL_CC;
+        } else {
+            process.env.REWORK_EMAIL_CC = originalCc;
+        }
     }
 });
 
@@ -1419,6 +1801,15 @@ test("getReworkEmailThread shapes mails newest-first with their replies", async 
                         send_status: "SENT",
                         send_error: null,
                         sent_at: new Date("2026-08-07T04:00:00.000Z"),
+                        cc_emails: "mdm.one@kpn-corp.com, agung@kpn-corp.com",
+                        attachments: [
+                            {
+                                name: "foto.png",
+                                path: "attachments/comments/2026-11-30/1_foto.png",
+                            },
+                            // A row nobody can render is dropped, not passed on.
+                            { name: "broken" },
+                        ],
                         replies: [],
                     },
                     {
@@ -1458,6 +1849,21 @@ test("getReworkEmailThread shapes mails newest-first with their replies", async 
         assert.equal(rows[0].toEmail, "approver@kpn-corp.com");
         assert.equal(rows[0].sendStatus, "SENT");
         assert.deepEqual(rows[0].replies, []);
+        assert.deepEqual(rows[0].ccEmails, [
+            "mdm.one@kpn-corp.com",
+            "agung@kpn-corp.com",
+        ]);
+        assert.deepEqual(rows[0].attachments, [
+            { name: "foto.png", path: "attachments/comments/2026-11-30/1_foto.png" },
+        ]);
+
+        // Read through to_jsonb, so the query survives a database that has not
+        // had 20261130_rework_email_cc_attachments.sql applied.
+        assert.match(captured[0].queryText, /to_jsonb\(e\)->>'cc_emails'/);
+        assert.match(captured[0].queryText, /to_jsonb\(e\)->'attachments'/);
+        // A mail sent before the columns existed reads as "nobody, nothing".
+        assert.deepEqual(rows[1].ccEmails, []);
+        assert.deepEqual(rows[1].attachments, []);
 
         assert.equal(rows[1].sendStatus, "FAILED");
         assert.equal(rows[1].sendError, "ECONNREFUSED");

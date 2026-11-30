@@ -835,6 +835,131 @@ const normalizeReworkNotifyVia = (value, codePrefix = "SINGLE_REQUEST") => {
     return channel;
 };
 
+// Images a rework mail may embed. They are the files the dialog uploaded
+// through POST /material/comments/upload-image, so the limits mirror that
+// endpoint's: same folder, same extensions.
+const REWORK_EMAIL_ATTACHMENT_PATH_PATTERN =
+    /^attachments\/comments\/\d{4}-\d{2}-\d{2}\/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(png|jpe?g|gif|webp)$/i;
+const REWORK_EMAIL_MAX_ATTACHMENTS = 10;
+// Whole-mail budget, not per file: most corporate mail hosts refuse a message
+// somewhere between 20 and 25 MB once it is base64-encoded.
+const REWORK_EMAIL_MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+const REWORK_EMAIL_ATTACHMENT_NAME_MAX_LENGTH = 150;
+
+const getReworkEmailAttachmentRoot = () =>
+    path.join(path.resolve(), "backend", "public");
+
+/**
+ * Validate the images a rework mail is asked to embed.
+ *
+ * The client only ever sends back paths the upload endpoint handed it, but a
+ * path in a request body is still input: without this check the endpoint would
+ * mail any file the server can read to an address the caller picked. So the
+ * path must be exactly the shape the upload endpoint produces, and must resolve
+ * to an existing file inside the comment-image folder.
+ *
+ * @param {Array<{name?: string, fileName?: string, path?: string, filePath?: string}>|null} value
+ * @param {string} [codePrefix] SINGLE_REQUEST | MASS_REQUEST — error-code scope
+ * @param {object} [deps] test seam
+ * @param {string} [deps.attachmentRoot] directory the relative paths resolve in
+ * @returns {Array<{name: string, path: string, absolutePath: string}>}
+ * @throws 400 `<PREFIX>_REWORK_EMAIL_ATTACHMENT_INVALID`
+ */
+const normalizeReworkEmailAttachments = (
+    value,
+    codePrefix = "SINGLE_REQUEST",
+    deps = {}
+) => {
+    if (value === undefined || value === null) {
+        return [];
+    }
+
+    const fail = message => {
+        throw buildChainReplaceError(
+            message,
+            `${codePrefix}_REWORK_EMAIL_ATTACHMENT_INVALID`,
+            { fieldKey: "emailAttachments" }
+        );
+    };
+
+    if (!Array.isArray(value)) {
+        fail("Email attachments must be a list of uploaded images");
+    }
+
+    if (value.length > REWORK_EMAIL_MAX_ATTACHMENTS) {
+        fail(
+            `A rework email can carry at most ${REWORK_EMAIL_MAX_ATTACHMENTS} images`
+        );
+    }
+
+    const attachmentRoot = deps.attachmentRoot ?? getReworkEmailAttachmentRoot();
+    const rootPrefix = `${path.resolve(attachmentRoot)}${path.sep}`;
+    const seenPaths = new Set();
+    const attachments = [];
+    let totalBytes = 0;
+
+    for (const item of value) {
+        const rawPath =
+            item && typeof item === "object" ? item.path ?? item.filePath : null;
+        const relativePath =
+            typeof rawPath === "string" ? rawPath.trim().replace(/^\/+/, "") : "";
+
+        if (!REWORK_EMAIL_ATTACHMENT_PATH_PATTERN.test(relativePath)) {
+            fail("Email attachment is not an uploaded comment image");
+        }
+
+        if (seenPaths.has(relativePath)) {
+            continue;
+        }
+
+        const absolutePath = path.resolve(attachmentRoot, relativePath);
+        let stats = null;
+
+        if (absolutePath.startsWith(rootPrefix)) {
+            try {
+                stats = fs.statSync(absolutePath);
+            } catch (error) {
+                stats = null;
+            }
+        }
+
+        if (!stats || !stats.isFile()) {
+            fail("Email attachment was not found. Please upload the image again");
+        }
+
+        totalBytes += stats.size;
+
+        if (totalBytes > REWORK_EMAIL_MAX_ATTACHMENT_BYTES) {
+            fail(
+                `Email attachments are limited to ${Math.round(
+                    REWORK_EMAIL_MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                )} MB in total`
+            );
+        }
+
+        const rawName =
+            typeof item.name === "string"
+                ? item.name
+                : typeof item.fileName === "string"
+                  ? item.fileName
+                  : "";
+        // A display name only: it becomes the attachment's filename header, so
+        // control characters and path separators have no business in it.
+        const name =
+            rawName
+                .replace(/[\u0000-\u001f\u007f\\/]/g, " ")
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, REWORK_EMAIL_ATTACHMENT_NAME_MAX_LENGTH) ||
+            path.basename(relativePath);
+
+        seenPaths.add(relativePath);
+        attachments.push({ name, path: relativePath, absolutePath });
+    }
+
+    return attachments;
+};
+
 /**
  * Normalize + require the mail content that goes with `notifyVia: 'EMAIL'`.
  *
@@ -845,16 +970,21 @@ const normalizeReworkNotifyVia = (value, codePrefix = "SINGLE_REQUEST") => {
  * he would get a blank message and no way to know what to review.
  *
  * @param {'APP'|'EMAIL'} notifyVia normalized channel
- * @param {object} [body] the request body's `emailSubject` / `emailBody`
+ * @param {object} [body] the request body's `emailSubject` / `emailBody`, plus
+ *                        the optional `emailAttachments` (uploaded images the
+ *                        mail embeds; see normalizeReworkEmailAttachments)
  * @param {string} [codePrefix] SINGLE_REQUEST | MASS_REQUEST — error-code scope
- * @returns {{emailSubject: string, emailBody: string}|null} null on the APP
- *          channel, where there is nothing to send
+ * @param {object} [deps] test seam, passed to normalizeReworkEmailAttachments
+ * @returns {{emailSubject: string, emailBody: string, emailAttachments: Array}|null}
+ *          null on the APP channel, where there is nothing to send
  * @throws 400 `<PREFIX>_REWORK_EMAIL_CONTENT_REQUIRED` when either is blank
+ * @throws 400 `<PREFIX>_REWORK_EMAIL_ATTACHMENT_INVALID` on a bad attachment
  */
 const assertReworkEmailContent = (
     notifyVia,
-    { emailSubject = null, emailBody = null } = {},
-    codePrefix = "SINGLE_REQUEST"
+    { emailSubject = null, emailBody = null, emailAttachments = null } = {},
+    codePrefix = "SINGLE_REQUEST",
+    deps = {}
 ) => {
     if (notifyVia !== REWORK_NOTIFY_CHANNELS.EMAIL) {
         return null;
@@ -888,7 +1018,15 @@ const assertReworkEmailContent = (
 
     // The body keeps the editor's own leading/trailing layout; only the subject
     // is trimmed, because a subject is a single line by definition.
-    return { emailSubject: subject, emailBody: String(emailBody) };
+    return {
+        emailSubject: subject,
+        emailBody: String(emailBody),
+        emailAttachments: normalizeReworkEmailAttachments(
+            emailAttachments,
+            codePrefix,
+            deps
+        ),
+    };
 };
 
 /**
@@ -1120,6 +1258,38 @@ const buildReworkNotifyResult = (notifyVia, ctx = {}) => {
 };
 
 /**
+ * Who is copied on a rework mail: every active Master Data (MDM_MATERIAL) user,
+ * plus the fixed addresses in REWORK_EMAIL_CC (comma separated).
+ *
+ * Never rejects — it runs after COMMIT, next to the send it feeds. A lookup
+ * that fails costs the mail its CC line, not the mail: the approver still gets
+ * it, and the thread row still records who was (not) copied.
+ *
+ * @param {object} client pg client, used after COMMIT
+ * @returns {Promise<string[]>} candidate addresses; the sender dedupes them and
+ *          drops the To address
+ */
+const resolveReworkEmailCcRecipients = async client => {
+    const emails = [];
+
+    try {
+        const mdmUsers = await queryActiveMdmMaterialUsers(client);
+        emails.push(...mdmUsers.map(user => user.email));
+    } catch (error) {
+        console.error(
+            "[rework-email] could not resolve the Master Data CC list:",
+            error
+        );
+    }
+
+    emails.push(...String(process.env.REWORK_EMAIL_CC ?? "").split(/[,;]/));
+
+    return emails
+        .map(email => String(email ?? "").trim())
+        .filter(email => email !== "");
+};
+
+/**
  * The `notify` block the EMAIL rework channel carries — the live send.
  *
  * Same post-commit rule as buildReworkNotifyResult, and the same reason: this
@@ -1140,7 +1310,7 @@ const buildReworkNotifyResult = (notifyVia, ctx = {}) => {
  *
  * @param {object} client pg client, used after COMMIT
  * @param {object} opts
- * @param {{emailSubject: string, emailBody: string}} opts.mailContent validated content
+ * @param {{emailSubject: string, emailBody: string, emailAttachments?: Array}} opts.mailContent validated content
  * @param {'SINGLE'|'MASS'} opts.requestKind mat_rework_email.request_kind
  * @param {number} opts.requestId    mat_single_request.id / mat_mass_request.id
  * @param {string} opts.requestNo    request_no the [VMS#...] thread token names
@@ -1171,6 +1341,8 @@ const sendReworkChainReplaceEmail = async (
         toEmail: approverEmail,
         toUserId: approverUserId,
         sentByUserId: actorUserId,
+        ccEmails: await resolveReworkEmailCcRecipients(client),
+        attachments: mailContent.emailAttachments ?? [],
     });
 
 const buildStepRejectPatch = ({ activeStep, reason } = {}) => {
@@ -7262,6 +7434,7 @@ const MaterialRequests = {
         notifyVia = null,
         emailSubject = null,
         emailBody = null,
+        emailAttachments = null,
         attachments = null,
     }) => {
         const savedFiles = [];
@@ -7276,7 +7449,7 @@ const MaterialRequests = {
             );
             const mailContent = assertReworkEmailContent(
                 notifyChannel,
-                { emailSubject, emailBody },
+                { emailSubject, emailBody, emailAttachments },
                 "SINGLE_REQUEST"
             );
             const replaceChain = isChainReplaceRequested(newApprovers);
@@ -8371,6 +8544,7 @@ const MaterialRequests = {
         notifyVia = null,
         emailSubject = null,
         emailBody = null,
+        emailAttachments = null,
         items = null,
     }) => {
         const savedFiles = [];
@@ -8385,7 +8559,7 @@ const MaterialRequests = {
             );
             const mailContent = assertReworkEmailContent(
                 notifyChannel,
-                { emailSubject, emailBody },
+                { emailSubject, emailBody, emailAttachments },
                 "MASS_REQUEST"
             );
 
@@ -8578,6 +8752,7 @@ const MaterialRequests = {
         notifyVia = null,
         emailSubject = null,
         emailBody = null,
+        emailAttachments = null,
         rejectReason = null,
         items = null,
     }) => {
@@ -8596,7 +8771,7 @@ const MaterialRequests = {
             const mailContent = hasRework
                 ? assertReworkEmailContent(
                       notifyChannel,
-                      { emailSubject, emailBody },
+                      { emailSubject, emailBody, emailAttachments },
                       "MASS_REQUEST"
                   )
                 : null;
@@ -9185,7 +9360,7 @@ const MaterialRequests = {
      * @param {object} opts
      * @param {'SINGLE'|'MASS'} opts.requestKind which request table
      * @param {number|string} opts.requestId the request's id
-     * @returns {Promise<Array<{id:number, subject:string, body:string, toEmail:string, sendStatus:string, sentAt:Date, replies:Array}>>}
+     * @returns {Promise<Array<{id:number, subject:string, body:string, toEmail:string, sendStatus:string, sentAt:Date, ccEmails:string[], attachments:Array<{name:string, path:string}>, replies:Array}>>}
      */
     getReworkEmailThread: async ({ requestKind, requestId }) => {
         try {
@@ -9199,6 +9374,10 @@ const MaterialRequests = {
                          e.send_status,
                          e.send_error,
                          e.sent_at,
+                         -- Read through to_jsonb so the query still runs before
+                         -- 20261130_rework_email_cc_attachments.sql adds them.
+                         to_jsonb(e)->>'cc_emails' AS cc_emails,
+                         to_jsonb(e)->'attachments' AS attachments,
                          COALESCE(reply_rows.replies, '[]'::jsonb) AS replies
                      FROM mat_rework_email e
                      LEFT JOIN LATERAL (
@@ -9228,6 +9407,19 @@ const MaterialRequests = {
                     sendStatus: row.send_status,
                     sendError: row.send_error ?? null,
                     sentAt: row.sent_at,
+                    ccEmails: String(row.cc_emails ?? "")
+                        .split(",")
+                        .map(email => email.trim())
+                        .filter(email => email !== ""),
+                    attachments: (Array.isArray(row.attachments)
+                        ? row.attachments
+                        : []
+                    )
+                        .filter(item => item && typeof item.path === "string")
+                        .map(item => ({
+                            name: String(item.name ?? ""),
+                            path: item.path,
+                        })),
                     replies: Array.isArray(row.replies) ? row.replies : [],
                 }));
             });
@@ -9507,6 +9699,8 @@ module.exports = {
     buildStepChainReplacePlan,
     buildReworkNotifyResult,
     assertReworkEmailContent,
+    normalizeReworkEmailAttachments,
+    resolveReworkEmailCcRecipients,
     sendReworkChainReplaceEmail,
     assertActiveApproverUsersExist,
     buildStepRejectPatch,

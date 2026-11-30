@@ -80,6 +80,102 @@ const truncateError = message =>
         .trim()
         .slice(0, SEND_ERROR_MAX_LENGTH) || "Unknown send error";
 
+const EMAIL_ADDRESS_PATTERN = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;
+
+/**
+ * The CC list as it actually goes on the wire.
+ *
+ * Accepts an array or a comma/semicolon separated string (the shape an env var
+ * arrives in). Addresses are compared case-insensitively, the To address is
+ * dropped (a recipient does not need his own copy), and anything that is not an
+ * address is dropped rather than handed to the SMTP server, where one bad
+ * entry would bounce the whole mail.
+ *
+ * @param {string[]|string|null} [value] candidate addresses
+ * @param {string} [toEmail] the mail's To address
+ * @returns {string[]} distinct, valid addresses in first-seen order
+ */
+const normalizeCcEmails = (value, toEmail = "") => {
+    const candidates = Array.isArray(value)
+        ? value
+        : String(value ?? "").split(/[,;]/);
+    const seen = new Set([String(toEmail ?? "").trim().toLowerCase()]);
+    const emails = [];
+
+    for (const candidate of candidates) {
+        const email = String(candidate ?? "").trim();
+        const key = email.toLowerCase();
+
+        if (!EMAIL_ADDRESS_PATTERN.test(email) || seen.has(key)) {
+            continue;
+        }
+
+        seen.add(key);
+        emails.push(email);
+    }
+
+    return emails;
+};
+
+/**
+ * The attachments a send was asked to carry, reduced to the ones it can.
+ *
+ * @param {Array<{name?: string, path?: string, absolutePath?: string}>} [value]
+ *        validated by assertReworkEmailContent before it gets here
+ * @returns {Array<{name: string, path: string, absolutePath: string}>}
+ */
+const normalizeAttachments = value =>
+    (Array.isArray(value) ? value : [])
+        .filter(item => item && typeof item === "object" && item.absolutePath)
+        .map(item => ({
+            name: String(item.name ?? "").trim() || "image",
+            path: String(item.path ?? ""),
+            absolutePath: String(item.absolutePath),
+        }));
+
+// Content-ID of the n-th inline image. Deterministic, so the html part and the
+// attachment list cannot drift apart.
+const buildInlineImageCid = index => `vms-rework-image-${index + 1}@vms`;
+
+const escapeHtml = value =>
+    String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+
+/**
+ * HTML alternative of a rework mail that carries images.
+ *
+ * Only built when there is something to embed: a mail with no image stays the
+ * plain-text mail it always was. The text is Master Data's own draft, so it is
+ * escaped and its layout (line breaks, the indentation of the item list) is
+ * reproduced with <br> and &nbsp; rather than white-space CSS, which desktop
+ * Outlook ignores.
+ *
+ * @param {string} body plain-text body as edited by Master Data
+ * @param {Array<{name: string}>} attachments inline images, in order
+ * @returns {string} html document fragment
+ */
+const buildReworkEmailHtml = (body, attachments = []) => {
+    const text = escapeHtml(body)
+        .replace(/\t/g, "    ")
+        .replace(/ {2}/g, " &nbsp;")
+        .replace(/\r?\n/g, "<br>\n");
+    const images = attachments
+        .map(
+            (attachment, index) =>
+                `<div style="margin-top:12px;"><img src="cid:${buildInlineImageCid(index)}" alt="${escapeHtml(attachment.name)}" style="max-width:100%;border:1px solid #dddddd;" /></div>`
+        )
+        .join("\n");
+
+    return `<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#222222;">${text}</div>\n${images}`;
+};
+
+// 42703 = undefined_column: the CC / attachment columns of
+// 20261130_rework_email_cc_attachments.sql are not there yet.
+const isMissingReworkEmailColumnError = error => error?.code === "42703";
+
 /**
  * Persist one outbound rework mail (sent or failed).
  *
@@ -89,6 +185,57 @@ const truncateError = message =>
  * @returns {Promise<number|null>} inserted id
  */
 const insertReworkEmailRow = async (client, row = {}) => {
+    const legacyValues = [
+        row.requestKind,
+        row.requestId,
+        row.messageId ?? null,
+        row.subject,
+        row.body,
+        row.toEmail,
+        row.toUserId ?? null,
+        row.sentByUserId ?? null,
+        row.sendStatus,
+        row.sendError ?? null,
+    ];
+    const ccEmails = Array.isArray(row.ccEmails) ? row.ccEmails : [];
+    const attachments = (Array.isArray(row.attachments) ? row.attachments : []).map(
+        attachment => ({ name: attachment.name, path: attachment.path })
+    );
+
+    try {
+        const result = await client.query(
+            `INSERT INTO mat_rework_email (
+                 request_kind,
+                 request_id,
+                 message_id,
+                 subject,
+                 body,
+                 to_email,
+                 to_user_id,
+                 sent_by_user_id,
+                 send_status,
+                 send_error,
+                 cc_emails,
+                 attachments
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)
+             RETURNING id`,
+            [
+                ...legacyValues,
+                ccEmails.length > 0 ? ccEmails.join(", ") : null,
+                JSON.stringify(attachments),
+            ]
+        );
+
+        return result?.rows?.[0]?.id ?? null;
+    } catch (error) {
+        if (!isMissingReworkEmailColumnError(error)) {
+            throw error;
+        }
+    }
+
+    // Before 20261130_rework_email_cc_attachments.sql is applied the two new
+    // columns do not exist. The thread anchor matters more than the CC list:
+    // without this row the approver's reply has nothing to thread on.
     const result = await client.query(
         `INSERT INTO mat_rework_email (
              request_kind,
@@ -103,18 +250,7 @@ const insertReworkEmailRow = async (client, row = {}) => {
              send_error
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING id`,
-        [
-            row.requestKind,
-            row.requestId,
-            row.messageId ?? null,
-            row.subject,
-            row.body,
-            row.toEmail,
-            row.toUserId ?? null,
-            row.sentByUserId ?? null,
-            row.sendStatus,
-            row.sendError ?? null,
-        ]
+        legacyValues
     );
 
     return result?.rows?.[0]?.id ?? null;
@@ -141,6 +277,11 @@ const insertReworkEmailRow = async (client, row = {}) => {
  * @param {string} [ctx.toEmail]            picked approver's mst_user.email
  * @param {string} [ctx.toUserId]           picked approver's mst_user.user_id
  * @param {string} [ctx.sentByUserId]       Master Data actor who reworked
+ * @param {string[]|string} [ctx.ccEmails]  addresses copied on the mail (the
+ *                                          Master Data team + REWORK_EMAIL_CC)
+ * @param {Array<{name:string, path:string, absolutePath:string}>} [ctx.attachments]
+ *                                          images embedded in the mail; already
+ *                                          validated by assertReworkEmailContent
  * @param {object} [deps]                   test seam
  * @param {object} [deps.transport]         nodemailer-shaped {sendMail}
  * @returns {Promise<{via:'EMAIL', sent:boolean, error?:string}>} the `notify`
@@ -157,6 +298,9 @@ const sendReworkApproverEmail = async (client, ctx = {}, deps = {}) => {
         return { via: "EMAIL", sent: false, error };
     }
 
+    const ccEmails = normalizeCcEmails(ctx.ccEmails, toEmail);
+    const attachments = normalizeAttachments(ctx.attachments);
+
     const baseRow = {
         requestKind: ctx.requestKind,
         requestId: ctx.requestId,
@@ -165,18 +309,37 @@ const sendReworkApproverEmail = async (client, ctx = {}, deps = {}) => {
         toEmail,
         toUserId: ctx.toUserId ?? null,
         sentByUserId: ctx.sentByUserId ?? null,
+        ccEmails,
+        attachments,
     };
 
     let messageId = null;
 
     try {
         const transport = deps.transport ?? getReworkEmailTransport();
-        const info = await transport.sendMail({
+        const message = {
             from: getReworkEmailSenderAddress(),
             to: toEmail,
             subject,
             text: body,
-        });
+        };
+
+        if (ccEmails.length > 0) {
+            message.cc = ccEmails;
+        }
+
+        // Images ride as attachments AND are embedded by Content-ID, so a
+        // client that will not render inline images still has the files.
+        if (attachments.length > 0) {
+            message.html = buildReworkEmailHtml(body, attachments);
+            message.attachments = attachments.map((attachment, index) => ({
+                filename: attachment.name,
+                path: attachment.absolutePath,
+                cid: buildInlineImageCid(index),
+            }));
+        }
+
+        const info = await transport.sendMail(message);
         messageId = info?.messageId ?? null;
     } catch (sendError) {
         const error = truncateError(sendError?.message ?? sendError);
@@ -228,5 +391,8 @@ module.exports = {
     getReworkEmailTransport,
     getReworkEmailSenderAddress,
     insertReworkEmailRow,
+    normalizeCcEmails,
+    buildReworkEmailHtml,
+    buildInlineImageCid,
     sendReworkApproverEmail,
 };

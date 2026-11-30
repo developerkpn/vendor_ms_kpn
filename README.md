@@ -78,6 +78,12 @@ database runs them too, so switch off the ones you don't need
 (`REWORK_EMAIL_INBOUND_ENABLED=false`, `AI_VALIDATION_ENABLED=false`) when
 testing alongside the deployed dev environment.
 
+A material rework sent "Via email" copies every active `MDM_MATERIAL` user. Set
+`REWORK_EMAIL_CC` (comma separated addresses) to copy people outside that group
+as well. The CC list and embedded images are recorded once
+`backend/migration/20261130_rework_email_cc_attachments.sql` has been applied;
+before that the mail still goes out with both, only the record is missing.
+
 ## Tests
 
 ```bash

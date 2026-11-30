@@ -324,6 +324,24 @@ const buildMassRequestItemsWithAttachments = (fields, files) => {
     });
 };
 
+// `emailAttachments` of a multipart rework body: a JSON-encoded list of the
+// images the dialog already uploaded. A value that does not parse is handed on
+// as-is so the service rejects it with its own 400 instead of this throwing a
+// SyntaxError that would surface as a 500.
+const parseEmailAttachmentsField = value => {
+    const raw = Array.isArray(value) ? value[0] : value;
+
+    if (raw === undefined || raw === null || String(raw).trim() === "") {
+        return null;
+    }
+
+    try {
+        return JSON.parse(String(raw));
+    } catch (error) {
+        return String(raw);
+    }
+};
+
 const MaterialController = {
     // Create a new material group
     createMaterialGroup: async (req, res) => {
@@ -2700,6 +2718,9 @@ const MaterialController = {
                     emailBody: fields.emailBody
                         ? String(fields.emailBody)
                         : null,
+                    emailAttachments: parseEmailAttachmentsField(
+                        fields.emailAttachments
+                    ),
                     items: buildMassRequestItemsWithAttachments(fields, files),
                 });
             } else {
@@ -2719,6 +2740,7 @@ const MaterialController = {
                     // validated) by the service only on the EMAIL channel.
                     emailSubject: req.body?.emailSubject ?? null,
                     emailBody: req.body?.emailBody ?? null,
+                    emailAttachments: req.body?.emailAttachments ?? null,
                 });
             }
 
@@ -2797,6 +2819,9 @@ const MaterialController = {
                         ? String(fields.emailSubject)
                         : null,
                     emailBody: fields.emailBody ? String(fields.emailBody) : null,
+                    emailAttachments: parseEmailAttachmentsField(
+                        fields.emailAttachments
+                    ),
                     rejectReason: text("rejectReason"),
                 };
                 items = buildMassRequestItemsWithAttachments(fields, files);
@@ -2811,6 +2836,7 @@ const MaterialController = {
                     notifyVia: req.body?.notifyVia ?? null,
                     emailSubject: req.body?.emailSubject ?? null,
                     emailBody: req.body?.emailBody ?? null,
+                    emailAttachments: req.body?.emailAttachments ?? null,
                     rejectReason: req.body?.rejectReason ?? null,
                 };
                 items = stripAttachmentInstructions(req.body?.items ?? null);
@@ -3379,6 +3405,9 @@ const MaterialController = {
                     emailBody: fields.emailBody
                         ? String(fields.emailBody)
                         : null,
+                    emailAttachments: parseEmailAttachmentsField(
+                        fields.emailAttachments
+                    ),
                     attachments: {
                         keepAttachmentIds: parseKeepAttachmentIds(
                             attachmentInstructions.keepAttachmentIds
@@ -3404,6 +3433,7 @@ const MaterialController = {
                     // validated) by the service only on the EMAIL channel.
                     emailSubject: req.body?.emailSubject ?? null,
                     emailBody: req.body?.emailBody ?? null,
+                    emailAttachments: req.body?.emailAttachments ?? null,
                 });
             }
 
