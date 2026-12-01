@@ -268,17 +268,42 @@ const findReworkEmailForReply = async (
     }
 
     // position(), not LIKE: the token goes in verbatim, so a request_no can
-    // never be read as a LIKE wildcard.
+    // never be read as a LIKE wildcard. Both [MMS#...] and legacy [VMS#...]
+    // thread subjects are matched.
     const bySubject = await client.query(
         `SELECT id, to_email
            FROM mat_rework_email
           WHERE position($1::text in subject) > 0
+             OR position($2::text in subject) > 0
           ORDER BY id DESC
           LIMIT 1`,
-        [`[VMS#${token}]`]
+        [`[MMS#${token}]`, `[VMS#${token}]`]
     );
 
     return bySubject.rows[0] ?? null;
+};
+
+/**
+ * Whether an inbound reply's From address matches one of the outbound mail's
+ * To recipients (`mat_rework_email.to_email`, which may hold comma-separated
+ * addresses such as the picked approver + requester).
+ *
+ * @param {string} [fromEmail]
+ * @param {string} [toEmail]
+ * @returns {boolean}
+ */
+const doesReplySenderMatch = (fromEmail, toEmail) => {
+    const sender = String(fromEmail ?? "").trim().toLowerCase();
+    if (sender === "") {
+        return false;
+    }
+
+    const recipients = String(toEmail ?? "")
+        .split(/[,;]/)
+        .map(entry => entry.trim().toLowerCase())
+        .filter(entry => entry !== "");
+
+    return recipients.includes(sender);
 };
 
 const insertReworkEmailReply = async (client, row = {}) => {
@@ -468,12 +493,10 @@ const pollReworkEmailReplies = async (
                     const inserted = await insertReworkEmailReply(client, {
                         reworkEmailId: candidate.reworkEmail.id,
                         fromEmail,
-                        senderMatches:
-                            fromEmail !== "" &&
-                            fromEmail ===
-                                String(candidate.reworkEmail.to_email ?? "")
-                                    .trim()
-                                    .toLowerCase(),
+                        senderMatches: doesReplySenderMatch(
+                            fromEmail,
+                            candidate.reworkEmail.to_email
+                        ),
                         messageId: parsed.messageId ?? null,
                         receivedAt: parsed.date ?? null,
                         // A bottom-posted reply strips to nothing; showing the
@@ -527,6 +550,7 @@ module.exports = {
     readPollCursor,
     savePollCursor,
     findReworkEmailForReply,
+    doesReplySenderMatch,
     insertReworkEmailReply,
     pollReworkEmailReplies,
 };

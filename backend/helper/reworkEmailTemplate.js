@@ -6,10 +6,11 @@
 // edits, and sends — nothing here sends anything, reads the network, or reads
 // the environment, so the wording stays unit-testable without a transport.
 //
-// The subject always carries a `[VMS#<request_no>]` token. It is the thread key
-// the inbound poller falls back to when a mail client drops In-Reply-To /
-// References, so it must survive Master Data's edits — ensureSubjectToken puts
-// it back if the editor deleted it.
+// The subject always carries a `[MMS#<request_no>]` token (with `[VMS#...]`
+// still recognised on legacy replies). It is the thread key the inbound poller
+// falls back to when a mail client drops In-Reply-To / References, so it must
+// survive Master Data's edits — ensureSubjectToken puts it back if the editor
+// deleted it.
 //
 // Plain text, not HTML, on purpose: the reply comes back through
 // stripQuotedReply, and a text/plain original keeps the approver's answer and
@@ -18,8 +19,9 @@
 // One partition of the token so the format is written once. Anything but `]`
 // and whitespace is a legal request_no here — the numbering schemes in play are
 // 1xxxxxxxxx (single) / 3xxxxxxxxx (mass item), but the token is matched, not
-// parsed, so it never has to know that.
-const REWORK_EMAIL_TOKEN_PATTERN = /\[VMS#([^\]\s]+)\]/;
+// parsed, so it never has to know that. Both MMS (current) and VMS (legacy)
+// prefixes are matched so replies to older threads continue to resolve.
+const REWORK_EMAIL_TOKEN_PATTERN = /\[(?:MMS|VMS)#([^\]\s]+)\]/;
 
 /** Longest PO-text / spec excerpt carried into the mail body before ellipsis. */
 const EXCERPT_MAX_LENGTH = 240;
@@ -31,10 +33,10 @@ const LABEL_WIDTH = 22;
  * The thread token for a request number.
  *
  * @param {string|number} requestNo request_no of the thread's request
- * @returns {string} e.g. `[VMS#1000000810]`
+ * @returns {string} e.g. `[MMS#1000000810]`
  */
 const buildReworkEmailToken = requestNo =>
-    `[VMS#${String(requestNo ?? "").trim()}]`;
+    `[MMS#${String(requestNo ?? "").trim()}]`;
 
 /**
  * Pull the request number back out of a subject line.
@@ -113,10 +115,42 @@ const REWORK_EMAIL_CLOSING = [
     "Mohon membalas email ini dengan hasil review atau tanggapan Anda.",
     "",
     "Terima kasih.",
-    "Vendor Management System (VMS)",
+    "Material Management System (MMS)",
 ].join("\n");
 
 const REWORK_EMAIL_GREETING = "Kepada Yth. Approver,";
+
+/**
+ * Format the requester identity for the `Requestor` line of the field block.
+ *
+ * Prefers an explicit `requesterLabel` override when provided; otherwise reads
+ * `requester_fullname` / `created_by` / `requester_user_id` and `requester_email`
+ * off the request/item row, e.g. `Mei Limbong (mei.limbong@energi-up.com)`.
+ *
+ * @param {object} [source] request or item row
+ * @param {string} [explicitLabel] optional pre-formatted label
+ * @returns {string} "" when neither name nor email is available
+ */
+const formatReworkRequester = (source = {}, explicitLabel) => {
+    const override = asText(explicitLabel);
+    if (override !== "") {
+        return override;
+    }
+
+    const name =
+        asText(source?.requester_fullname) ||
+        asText(source?.created_by) ||
+        asText(source?.requester_user_id);
+    const email = asText(source?.requester_email);
+
+    if (name !== "" && email !== "") {
+        return name.toLowerCase() === email.toLowerCase()
+            ? name
+            : `${name} (${email})`;
+    }
+
+    return name || email;
+};
 
 /**
  * The greeting line, addressed to the picked approver when his name is known.
@@ -138,7 +172,7 @@ const buildReworkEmailGreeting = approverName => {
  * Compose the rework mail for a SINGLE material request.
  *
  * Thread identity is `request_no` — the same number the request is known by
- * everywhere else in VMS.
+ * everywhere else in MMS.
  *
  * @param {object} [row] a mat_single_request row as the existing list loader
  *                       returns it (runSingleRequestListQuery): `ticket_number`
@@ -147,9 +181,13 @@ const buildReworkEmailGreeting = approverName => {
  * @param {object} [options]
  * @param {string} [options.approverName] fullname of the picked approver, when
  *                                        the dialog asked about one
+ * @param {string} [options.requesterLabel] optional pre-formatted requester label
  * @returns {{subject: string, body: string, requestNo: string}}
  */
-const buildSingleReworkEmailTemplate = (row = {}, { approverName } = {}) => {
+const buildSingleReworkEmailTemplate = (
+    row = {},
+    { approverName, requesterLabel } = {}
+) => {
     const requestNo = asText(row.ticket_number ?? row.request_no);
     // long_text_1..3 are ONE 250-char box positionally partitioned (40 + 3x70),
     // so they concatenate back separator-less — see buildMaterialStagingPayload.
@@ -161,9 +199,10 @@ const buildSingleReworkEmailTemplate = (row = {}, { approverName } = {}) => {
         buildReworkEmailGreeting(approverName),
         "",
         "Permintaan material berikut dikembalikan oleh Master Data dan kini",
-        "menunggu review Anda di VMS.",
+        "menunggu review Anda di MMS.",
         "",
         field("No. Request", orDash(requestNo)),
+        field("Requestor", orDash(formatReworkRequester(row, requesterLabel))),
         field("Jenis Ticket", orDash(row.ticket_type)),
         field("Deskripsi Material", orDash(row.material_description)),
         field("Plant / Sloc", plantSloc(row.plant_code, row.sloc_code)),
@@ -214,7 +253,7 @@ const buildSingleReworkEmailTemplate = (row = {}, { approverName } = {}) => {
  */
 const buildMassReworkEmailTemplate = (
     items = [],
-    { approverName, anchorItem } = {}
+    { approverName, anchorItem, requesterLabel } = {}
 ) => {
     const rows = Array.isArray(items) ? items : [];
     const firstItem = anchorItem ?? rows[0] ?? {};
@@ -258,9 +297,13 @@ const buildMassReworkEmailTemplate = (
         buildReworkEmailGreeting(approverName),
         "",
         "Permintaan material massal berikut dikembalikan oleh Master Data dan",
-        "kini menunggu review Anda di VMS.",
+        "kini menunggu review Anda di MMS.",
         "",
         field("No. Request", orDash(requestNo)),
+        field(
+            "Requestor",
+            orDash(formatReworkRequester(firstItem, requesterLabel))
+        ),
         field("Jenis Ticket", orDash(firstItem.ticket_type)),
         field(
             "Plant / Sloc",
@@ -291,6 +334,7 @@ module.exports = {
     buildReworkEmailToken,
     extractReworkEmailToken,
     ensureSubjectToken,
+    formatReworkRequester,
     buildReworkEmailGreeting,
     buildSingleReworkEmailTemplate,
     buildMassReworkEmailTemplate,

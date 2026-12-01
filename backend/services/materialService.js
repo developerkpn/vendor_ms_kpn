@@ -1290,6 +1290,49 @@ const resolveReworkEmailCcRecipients = async client => {
 };
 
 /**
+ * Extra `To` recipient(s) for a rework mail: the requester who created the
+ * request, so both the picked approver and the requester receive the mail on
+ * the `To` line.
+ *
+ * Never rejects — it runs after COMMIT, next to resolveReworkEmailCcRecipients.
+ * If the requester account is inactive, missing, or has no email on file, it
+ * resolves to `[]` so the mail still goes out to the picked approver.
+ *
+ * @param {object} client pg client, used after COMMIT
+ * @param {string|number|null} [requesterUserId] created_by / requester_user_id
+ * @returns {Promise<string[]>}
+ */
+const resolveReworkEmailRequesterRecipients = async (
+    client,
+    requesterUserId
+) => {
+    const id = String(requesterUserId ?? "").trim();
+    if (id === "") {
+        return [];
+    }
+
+    try {
+        const result = await client.query(
+            `SELECT mu.user_id, mu.email, mu.is_active
+               FROM ${MATERIAL_PEOPLE_SQL} mu
+              WHERE mu.user_id = ANY($1::text[])`,
+            [[id]]
+        );
+
+        return (result?.rows ?? [])
+            .filter(row => row && row.is_active !== false)
+            .map(row => String(row.email ?? "").trim())
+            .filter(email => email !== "");
+    } catch (error) {
+        console.error(
+            "[rework-email] could not resolve the requester To address:",
+            error
+        );
+        return [];
+    }
+};
+
+/**
  * The `notify` block the EMAIL rework channel carries — the live send.
  *
  * Same post-commit rule as buildReworkNotifyResult, and the same reason: this
@@ -1313,10 +1356,11 @@ const resolveReworkEmailCcRecipients = async client => {
  * @param {{emailSubject: string, emailBody: string, emailAttachments?: Array}} opts.mailContent validated content
  * @param {'SINGLE'|'MASS'} opts.requestKind mat_rework_email.request_kind
  * @param {number} opts.requestId    mat_single_request.id / mat_mass_request.id
- * @param {string} opts.requestNo    request_no the [VMS#...] thread token names
+ * @param {string} opts.requestNo    request_no the [MMS#...] thread token names
  * @param {string} opts.approverUserId the picked new Approval 1
  * @param {string|null} opts.approverEmail his mst_user.email, already resolved
  *                                         by assertActiveApproverUsersExist
+ * @param {string|null} [opts.requesterUserId] the request's creator, added to To
  * @param {string} [opts.actorUserId] the Master Data actor
  * @returns {Promise<{via:'EMAIL', sent:boolean, error?:string}>}
  */
@@ -1329,6 +1373,7 @@ const sendReworkChainReplaceEmail = async (
         requestNo,
         approverUserId,
         approverEmail,
+        requesterUserId = null,
         actorUserId = null,
     } = {}
 ) =>
@@ -1339,6 +1384,10 @@ const sendReworkChainReplaceEmail = async (
         subject: mailContent.emailSubject,
         body: mailContent.emailBody,
         toEmail: approverEmail,
+        additionalToEmails: await resolveReworkEmailRequesterRecipients(
+            client,
+            requesterUserId
+        ),
         toUserId: approverUserId,
         sentByUserId: actorUserId,
         ccEmails: await resolveReworkEmailCcRecipients(client),
@@ -3631,6 +3680,7 @@ const notifyMassRework = async (
             requestNo: anchor.request_no ?? null,
             approverUserId: rework.approverUserId,
             approverEmail: rework.approverEmail,
+            requesterUserId: anchor.created_by ?? null,
             actorUserId,
         });
     }
@@ -5073,6 +5123,7 @@ const buildSingleRequestSelectFields = ({
                                   : SINGLE_REQUEST_LEGACY_REWORK_SELECT_FIELDS
                           },
                           COALESCE(u.username, r.created_by) AS created_by,
+                          u.fullname AS requester_fullname,
                           u.email AS requester_email,
                           ${
                               includeEmailReplyCount
@@ -5111,6 +5162,7 @@ const SINGLE_REQUEST_GROUP_BY = `r.id,
                           mis.code,
                           mis.name,
                           u.username,
+                          u.fullname,
                           u.email,
                           step_rows.approval_steps,
                           step_rows.active_step`;
@@ -7623,6 +7675,10 @@ const MaterialRequests = {
                                         approverEmails.get(
                                             String(plan.approverIds[0])
                                         ) ?? null,
+                                    requesterUserId:
+                                        snapshot.requester_user_id ??
+                                        snapshot.created_by ??
+                                        null,
                                     actorUserId,
                                 }
                             );
@@ -9150,6 +9206,10 @@ const MaterialRequests = {
                         i.sap_push_status,
                         i.sap_pushed_at,
                         i.sap_error_msg,
+                        i.created_by AS requester_user_id,
+                        COALESCE(u.username, i.created_by) AS created_by,
+                        u.fullname AS requester_fullname,
+                        u.email AS requester_email,
                         COALESCE(item_steps.approval_steps, '[]'::jsonb) AS approval_steps,
                         item_steps.active_step,
                         -- The reviewer dialog stages attachment changes against
@@ -9157,6 +9217,7 @@ const MaterialRequests = {
                         -- rows, not just a count.
                         COALESCE(item_attachments.attachments, '[]'::jsonb) AS attachments
                     FROM mat_mass_request_item i
+                    LEFT JOIN ${MATERIAL_PEOPLE_SQL} u ON u.user_id = i.created_by
                     LEFT JOIN LATERAL (
                         SELECT
                             COALESCE(
@@ -9701,6 +9762,7 @@ module.exports = {
     assertReworkEmailContent,
     normalizeReworkEmailAttachments,
     resolveReworkEmailCcRecipients,
+    resolveReworkEmailRequesterRecipients,
     sendReworkChainReplaceEmail,
     assertActiveApproverUsersExist,
     buildStepRejectPatch,

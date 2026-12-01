@@ -11,6 +11,7 @@ const {
     buildMassReworkEmailTemplate,
     ensureSubjectToken,
     extractReworkEmailToken,
+    formatReworkRequester,
 } = require("../helper/reworkEmailTemplate");
 const reworkEmailSender = require("../helper/reworkEmailSender");
 const reworkEmailInboundService = require("../services/reworkEmailInboundService");
@@ -25,6 +26,9 @@ const reworkEmailInboundService = require("../services/reworkEmailInboundService
 const singleRequestRow = () => ({
     id: 810,
     ticket_number: "1000000810",
+    created_by: "mei.limbong",
+    requester_fullname: "Mei Limbong",
+    requester_email: "mei.limbong@energi-up.com",
     ticket_type: "Create",
     material_description: "BOLT HEX M10",
     plant_code: "EU73",
@@ -40,6 +44,9 @@ const massItemRows = () => [
         id: 9001,
         item_no: 1,
         request_no: "3000000012",
+        created_by: "mei.limbong",
+        requester_fullname: "Mei Limbong",
+        requester_email: "mei.limbong@energi-up.com",
         ticket_type: "Create",
         material_description: "BOLT HEX M10",
         uom: "PC",
@@ -52,6 +59,9 @@ const massItemRows = () => [
         id: 9002,
         item_no: 2,
         request_no: "3000000013",
+        created_by: "mei.limbong",
+        requester_fullname: "Mei Limbong",
+        requester_email: "mei.limbong@energi-up.com",
         ticket_type: "Create",
         material_description: "NUT HEX M10",
         uom: "PC",
@@ -72,12 +82,17 @@ test("buildSingleReworkEmailTemplate composes the request into a tokenised draft
     );
 
     assert.equal(requestNo, "1000000810");
-    assert.match(subject, /\[VMS#1000000810\]/);
+    assert.match(subject, /\[MMS#1000000810\]/);
 
-    // Every field the approver needs to know what he is being asked about.
+    // Every field the approver needs to know what he is being asked about,
+    // with Requestor placed immediately below No. Request and MMS naming.
     assert.match(body, /^Kepada Yth\. Approver,/);
-    assert.match(body, /No\. Request\s+: 1000000810/);
-    assert.match(body, /Jenis Ticket\s+: Create/);
+    assert.match(body, /menunggu review Anda di MMS\./);
+    assert.doesNotMatch(body, /menunggu review Anda di VMS\./);
+    assert.match(
+        body,
+        /No\. Request\s+: 1000000810\nRequestor\s+: Mei Limbong \(mei\.limbong@energi-up\.com\)\nJenis Ticket\s+: Create/
+    );
     assert.match(body, /Deskripsi Material\s+: BOLT HEX M10/);
     assert.match(body, /Plant \/ Sloc\s+: EU73 \/ ST01/);
     assert.match(body, /Base UOM\s+: PC/);
@@ -87,9 +102,10 @@ test("buildSingleReworkEmailTemplate composes the request into a tokenised draft
         /PO Text \/ Spesifikasi\s+: BOLT HEX M10 X 30MM GALVANIZED DIN933 GRADE 8\.8/
     );
 
-    // The closing reply instruction (the Catatan editing note was dropped by
-    // product decision 2026-08-07).
+    // The closing reply instruction and MMS signature.
     assert.match(body, /Mohon membalas email ini/);
+    assert.match(body, /Material Management System \(MMS\)/);
+    assert.doesNotMatch(body, /Vendor Management System \(VMS\)/);
     assert.doesNotMatch(body, /dapat disunting oleh Master Data/);
 });
 
@@ -98,9 +114,33 @@ test("buildSingleReworkEmailTemplate degrades to dashes on an empty request", ()
         ticket_number: "1000000999",
     });
 
+    assert.match(body, /Requestor\s+: -/);
     assert.match(body, /Deskripsi Material\s+: -/);
     assert.match(body, /Plant \/ Sloc\s+: -/);
     assert.match(body, /PO Text \/ Spesifikasi\s+: -/);
+});
+
+test("formatReworkRequester degrades cleanly across fullname, username and email", () => {
+    assert.equal(
+        formatReworkRequester({
+            requester_fullname: "Mei Limbong",
+            created_by: "mei.limbong",
+            requester_email: "mei.limbong@energi-up.com",
+        }),
+        "Mei Limbong (mei.limbong@energi-up.com)"
+    );
+    assert.equal(
+        formatReworkRequester({
+            created_by: "mei.limbong",
+            requester_email: "mei.limbong@energi-up.com",
+        }),
+        "mei.limbong (mei.limbong@energi-up.com)"
+    );
+    assert.equal(
+        formatReworkRequester({ created_by: "mei.limbong" }),
+        "mei.limbong"
+    );
+    assert.equal(formatReworkRequester({}), "");
 });
 
 test("buildMassReworkEmailTemplate lists every item and threads on the first one", () => {
@@ -111,10 +151,16 @@ test("buildMassReworkEmailTemplate lists every item and threads on the first one
     // Thread identity is the FIRST item's request_no — the row mass rework
     // locks FOR UPDATE and gates the whole batch on.
     assert.equal(requestNo, "3000000012");
-    assert.match(subject, /\[VMS#3000000012\]/);
+    assert.match(subject, /\[MMS#3000000012\]/);
     assert.doesNotMatch(subject, /3000000013/);
 
+    assert.match(body, /kini menunggu review Anda di MMS\./);
+    assert.match(
+        body,
+        /No\. Request\s+: 3000000012\nRequestor\s+: Mei Limbong \(mei\.limbong@energi-up\.com\)\nJenis Ticket\s+: Create/
+    );
     assert.match(body, /Jumlah Item\s+: 2/);
+    assert.match(body, /Material Management System \(MMS\)/);
     // Uniform batch -> one plant line, no per-item repetition.
     assert.match(body, /Plant \/ Sloc\s+: EU73 \/ ST01/);
 
@@ -258,8 +304,12 @@ test("getSingleRequestReworkEmailTemplate greets the approver the dialog picked"
 
         assert.match(body, /^Kepada Yth\. Budi Santoso,/);
         // The rest of the draft is untouched by the name.
-        assert.match(subject, /\[VMS#1000000810\]/);
+        assert.match(subject, /\[MMS#1000000810\]/);
         assert.match(body, /No\. Request\s+: 1000000810/);
+        assert.match(
+            body,
+            /Requestor\s+: Mei Limbong \(mei\.limbong@energi-up\.com\)/
+        );
 
         assert.equal(approverLookups(stub).length, 1);
         assert.deepEqual(approverLookups(stub)[0].params, ["APP-07"]);
@@ -328,7 +378,11 @@ test("getMassRequestReworkEmailTemplate greets the approver the dialog picked", 
             });
 
         assert.match(body, /^Kepada Yth\. Budi Santoso,/);
-        assert.match(subject, /\[VMS#3000000012\]/);
+        assert.match(subject, /\[MMS#3000000012\]/);
+        assert.match(
+            body,
+            /Requestor\s+: Mei Limbong \(mei\.limbong@energi-up\.com\)/
+        );
         assert.match(body, /Jumlah Item\s+: 2/);
 
         assert.equal(approverLookups(stub).length, 1);
@@ -362,11 +416,15 @@ test("getMassRequestReworkEmailTemplate asks nothing when no approver was picked
 test("ensureSubjectToken appends the token only when it is missing", () => {
     assert.equal(
         ensureSubjectToken("Review request", "1000000810"),
-        "Review request [VMS#1000000810]"
+        "Review request [MMS#1000000810]"
     );
 
-    // Already tokenised -> untouched, even mid-subject, so a hand-corrected
-    // subject never ends up carrying two tokens.
+    // Already tokenised -> untouched, even mid-subject (both MMS and legacy VMS),
+    // so a hand-corrected subject never ends up carrying two tokens.
+    assert.equal(
+        ensureSubjectToken("Re: [MMS#1000000810] review", "1000000810"),
+        "Re: [MMS#1000000810] review"
+    );
     assert.equal(
         ensureSubjectToken("Re: [VMS#1000000810] review", "1000000810"),
         "Re: [VMS#1000000810] review"
@@ -375,21 +433,25 @@ test("ensureSubjectToken appends the token only when it is missing", () => {
     // A subject carrying SOME token is left alone: re-tokenising would fork the
     // thread rather than fix it.
     assert.equal(
-        ensureSubjectToken("Review [VMS#1000000999]", "1000000810"),
-        "Review [VMS#1000000999]"
+        ensureSubjectToken("Review [MMS#1000000999]", "1000000810"),
+        "Review [MMS#1000000999]"
     );
 
-    assert.equal(ensureSubjectToken("   ", "1000000810"), "[VMS#1000000810]");
-    assert.equal(ensureSubjectToken(null, "1000000810"), "[VMS#1000000810]");
+    assert.equal(ensureSubjectToken("   ", "1000000810"), "[MMS#1000000810]");
+    assert.equal(ensureSubjectToken(null, "1000000810"), "[MMS#1000000810]");
 });
 
-test("extractReworkEmailToken reads the token back out of a reply subject", () => {
+test("extractReworkEmailToken reads both MMS and legacy VMS tokens out of a reply subject", () => {
+    assert.equal(
+        extractReworkEmailToken("Re: Review Request Material [MMS#1000000810]"),
+        "1000000810"
+    );
     assert.equal(
         extractReworkEmailToken("Re: Review Request Material [VMS#1000000810]"),
         "1000000810"
     );
     assert.equal(
-        extractReworkEmailToken("RE: FW: [VMS#3000000012] mohon dicek"),
+        extractReworkEmailToken("RE: FW: [MMS#3000000012] mohon dicek"),
         "3000000012"
     );
     assert.equal(extractReworkEmailToken("Re: rapat mingguan"), null);
@@ -564,7 +626,7 @@ test("sendReworkApproverEmail records a SENT row and reports sent:true", async (
     // The token is re-applied on the way out, so a subject the editor stripped
     // still threads.
     assert.equal(sent.length, 1);
-    assert.equal(sent[0].subject, "Review request [VMS#1000000810]");
+    assert.equal(sent[0].subject, "Review request [MMS#1000000810]");
     assert.equal(sent[0].to, "approver@kpn-corp.com");
     assert.equal(sent[0].text, "Mohon direview.");
     // No image, no CC: the mail stays the plain-text mail it always was.
@@ -577,7 +639,7 @@ test("sendReworkApproverEmail records a SENT row and reports sent:true", async (
         "SINGLE",
         810,
         "<vms-1@kpndomain.com>",
-        "Review request [VMS#1000000810]",
+        "Review request [MMS#1000000810]",
         "Mohon direview.",
         "approver@kpn-corp.com",
         "APP-07",
@@ -587,6 +649,61 @@ test("sendReworkApproverEmail records a SENT row and reports sent:true", async (
         null,
         "[]",
     ]);
+});
+
+test("sendReworkApproverEmail puts the requester in To alongside the approver and dedupes CC", async () => {
+    const client = fakePgClient();
+    const sent = [];
+    const transport = {
+        sendMail: async message => {
+            sent.push(message);
+            return { messageId: "<mms-to-req@kpndomain.com>" };
+        },
+    };
+
+    const notify = await reworkEmailSender.sendReworkApproverEmail(
+        client,
+        {
+            requestKind: "SINGLE",
+            requestId: 810,
+            requestNo: "1000000810",
+            subject: "Review request",
+            body: "Mohon direview.",
+            toEmail: "approver@kpn-corp.com",
+            additionalToEmails: [
+                "mei.limbong@energi-up.com",
+                // Duplicates / invalid addresses are ignored.
+                "APPROVER@kpn-corp.com",
+                "not-an-email",
+                "",
+            ],
+            toUserId: "APP-07",
+            sentByUserId: "MDM-01",
+            ccEmails: [
+                "mdm.one@kpn-corp.com",
+                // Neither To recipient is repeated in CC.
+                "MEI.LIMBONG@energi-up.com",
+                "approver@kpn-corp.com",
+                "wildan@kpn-corp.com",
+            ],
+        },
+        { transport }
+    );
+
+    assert.deepEqual(notify, { via: "EMAIL", sent: true });
+    assert.deepEqual(sent[0].to, [
+        "approver@kpn-corp.com",
+        "mei.limbong@energi-up.com",
+    ]);
+    assert.deepEqual(sent[0].cc, [
+        "mdm.one@kpn-corp.com",
+        "wildan@kpn-corp.com",
+    ]);
+    // Both To recipients are recorded on mat_rework_email.to_email.
+    assert.equal(
+        client.inserts[0][5],
+        "approver@kpn-corp.com, mei.limbong@energi-up.com"
+    );
 });
 
 test("sendReworkApproverEmail copies the CC list and embeds the images", async () => {
@@ -1195,8 +1312,9 @@ test("requestSingleRequestRework mails the picked recipient and changes nothing 
             requestNo: "1000000810",
             subject: "Review Request Material 1000000810",
             body: "Kepada Yth. Approver,\n\nMohon direview.",
-            // Resolved from the validation query, not a second round trip.
+            // Approver + requester both go on To; Master Data + fixed env go on CC.
             toEmail: "app-07@kpn-corp.com",
+            additionalToEmails: ["req-01@kpn-corp.com"],
             toUserId: "APP-07",
             sentByUserId: "MDM-01",
             // The Master Data team is copied, then the fixed addresses.
@@ -1396,8 +1514,12 @@ test("stripQuotedReply returns empty when the reply is nothing but quote", () =>
 // Inbound matching
 // ---------------------------------------------------------------------------
 
-const { extractReferencedMessageIds, findReworkEmailForReply, resolveCursorStart } =
-    reworkEmailInboundService;
+const {
+    doesReplySenderMatch,
+    extractReferencedMessageIds,
+    findReworkEmailForReply,
+    resolveCursorStart,
+} = reworkEmailInboundService;
 
 test("extractReferencedMessageIds reads In-Reply-To and References, normalised", () => {
     const ids = extractReferencedMessageIds({
@@ -1436,10 +1558,9 @@ const inboundLookupClient = rows => {
 
             if (/position\(\$1::text in subject\)/.test(queryText)) {
                 return {
-                    rows:
-                        rows.bySubjectToken === params[0]
-                            ? [{ id: 502, to_email: "approver@kpn-corp.com" }]
-                            : [],
+                    rows: params.includes(rows.bySubjectToken)
+                        ? [{ id: 502, to_email: "approver@kpn-corp.com" }]
+                        : [],
                 };
             }
 
@@ -1470,22 +1591,46 @@ test("findReworkEmailForReply matches on In-Reply-To before anything else", asyn
     assert.equal(client.queries.length, 1);
 });
 
-test("findReworkEmailForReply falls back to the [VMS#...] subject token", async () => {
-    const client = inboundLookupClient({
+test("findReworkEmailForReply falls back to both [MMS#...] and legacy [VMS#...] subject tokens", async () => {
+    const mmsClient = inboundLookupClient({
+        byMessageId: null,
+        bySubjectToken: "[MMS#1000000810]",
+    });
+
+    const mmsMatch = await findReworkEmailForReply(mmsClient, {
+        // A client that dropped In-Reply-To and References entirely.
+        referencedIds: [],
+        subject: "RE: Review Request Material [MMS#1000000810]",
+    });
+
+    assert.deepEqual(mmsMatch, { id: 502, to_email: "approver@kpn-corp.com" });
+    assert.equal(mmsClient.queries.length, 1);
+    // Both tokens go in as parameters, never spliced into a LIKE pattern.
+    assert.deepEqual(mmsClient.queries[0].params, [
+        "[MMS#1000000810]",
+        "[VMS#1000000810]",
+    ]);
+
+    const vmsClient = inboundLookupClient({
         byMessageId: null,
         bySubjectToken: "[VMS#1000000810]",
     });
-
-    const match = await findReworkEmailForReply(client, {
-        // A client that dropped In-Reply-To and References entirely.
+    const vmsMatch = await findReworkEmailForReply(vmsClient, {
         referencedIds: [],
         subject: "RE: Review Request Material [VMS#1000000810]",
     });
+    assert.deepEqual(vmsMatch, { id: 502, to_email: "approver@kpn-corp.com" });
+});
 
-    assert.deepEqual(match, { id: 502, to_email: "approver@kpn-corp.com" });
-    assert.equal(client.queries.length, 1);
-    // The token goes in as a parameter, never spliced into a LIKE pattern.
-    assert.deepEqual(client.queries[0].params, ["[VMS#1000000810]"]);
+test("doesReplySenderMatch recognises any recipient listed in a multi-recipient to_email", () => {
+    const combinedTo = "approver@kpn-corp.com, mei.limbong@energi-up.com";
+    assert.equal(doesReplySenderMatch("APPROVER@kpn-corp.com", combinedTo), true);
+    assert.equal(
+        doesReplySenderMatch("mei.limbong@energi-up.com", combinedTo),
+        true
+    );
+    assert.equal(doesReplySenderMatch("someone@else.com", combinedTo), false);
+    assert.equal(doesReplySenderMatch("", combinedTo), false);
 });
 
 test("findReworkEmailForReply gives up on ordinary mail", async () => {

@@ -82,24 +82,64 @@ const truncateError = message =>
 
 const EMAIL_ADDRESS_PATTERN = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;
 
+const splitEmailCandidates = value =>
+    Array.isArray(value)
+        ? value.flatMap(entry => String(entry ?? "").split(/[,;]/))
+        : String(value ?? "").split(/[,;]/);
+
+/**
+ * The To list as it goes on the wire: the picked approver first, followed by
+ * any additional To recipients (such as the requester) that carry a valid,
+ * distinct address.
+ *
+ * @param {string} [primaryEmail] picked approver's mst_user.email
+ * @param {string[]|string|null} [additionalEmails] extra To addresses (e.g. requester)
+ * @returns {string[]} distinct addresses with primaryEmail at index 0, or [] when primaryEmail is blank
+ */
+const normalizeToEmails = (primaryEmail = "", additionalEmails = null) => {
+    const primary = String(primaryEmail ?? "").trim();
+    if (primary === "") {
+        return [];
+    }
+
+    const seen = new Set([primary.toLowerCase()]);
+    const emails = [primary];
+
+    for (const candidate of splitEmailCandidates(additionalEmails)) {
+        const email = String(candidate ?? "").trim();
+        const key = email.toLowerCase();
+
+        if (!EMAIL_ADDRESS_PATTERN.test(email) || seen.has(key)) {
+            continue;
+        }
+
+        seen.add(key);
+        emails.push(email);
+    }
+
+    return emails;
+};
+
 /**
  * The CC list as it actually goes on the wire.
  *
  * Accepts an array or a comma/semicolon separated string (the shape an env var
- * arrives in). Addresses are compared case-insensitively, the To address is
+ * arrives in). Addresses are compared case-insensitively, every To address is
  * dropped (a recipient does not need his own copy), and anything that is not an
  * address is dropped rather than handed to the SMTP server, where one bad
  * entry would bounce the whole mail.
  *
  * @param {string[]|string|null} [value] candidate addresses
- * @param {string} [toEmail] the mail's To address
+ * @param {string|string[]} [toEmails] the mail's To address(es)
  * @returns {string[]} distinct, valid addresses in first-seen order
  */
-const normalizeCcEmails = (value, toEmail = "") => {
-    const candidates = Array.isArray(value)
-        ? value
-        : String(value ?? "").split(/[,;]/);
-    const seen = new Set([String(toEmail ?? "").trim().toLowerCase()]);
+const normalizeCcEmails = (value, toEmails = "") => {
+    const candidates = splitEmailCandidates(value);
+    const seen = new Set(
+        splitEmailCandidates(toEmails)
+            .map(entry => String(entry ?? "").trim().toLowerCase())
+            .filter(entry => entry !== "")
+    );
     const emails = [];
 
     for (const candidate of candidates) {
@@ -275,6 +315,7 @@ const insertReworkEmailRow = async (client, row = {}) => {
  * @param {string} ctx.subject              subject as edited by Master Data
  * @param {string} ctx.body                 plain-text body as edited by Master Data
  * @param {string} [ctx.toEmail]            picked approver's mst_user.email
+ * @param {string[]|string} [ctx.additionalToEmails] extra To addresses (e.g. requester)
  * @param {string} [ctx.toUserId]           picked approver's mst_user.user_id
  * @param {string} [ctx.sentByUserId]       Master Data actor who reworked
  * @param {string[]|string} [ctx.ccEmails]  addresses copied on the mail (the
@@ -290,15 +331,15 @@ const insertReworkEmailRow = async (client, row = {}) => {
 const sendReworkApproverEmail = async (client, ctx = {}, deps = {}) => {
     const subject = ensureSubjectToken(ctx.subject, ctx.requestNo);
     const body = String(ctx.body ?? "");
-    const toEmail = String(ctx.toEmail ?? "").trim();
+    const toEmails = normalizeToEmails(ctx.toEmail, ctx.additionalToEmails);
 
-    if (toEmail === "") {
+    if (toEmails.length === 0) {
         const error = `Approver ${ctx.toUserId ?? "(unknown)"} has no email address`;
         console.error(`[rework-email] ${error}`);
         return { via: "EMAIL", sent: false, error };
     }
 
-    const ccEmails = normalizeCcEmails(ctx.ccEmails, toEmail);
+    const ccEmails = normalizeCcEmails(ctx.ccEmails, toEmails);
     const attachments = normalizeAttachments(ctx.attachments);
 
     const baseRow = {
@@ -306,7 +347,7 @@ const sendReworkApproverEmail = async (client, ctx = {}, deps = {}) => {
         requestId: ctx.requestId,
         subject,
         body,
-        toEmail,
+        toEmail: toEmails.join(", "),
         toUserId: ctx.toUserId ?? null,
         sentByUserId: ctx.sentByUserId ?? null,
         ccEmails,
@@ -319,7 +360,7 @@ const sendReworkApproverEmail = async (client, ctx = {}, deps = {}) => {
         const transport = deps.transport ?? getReworkEmailTransport();
         const message = {
             from: getReworkEmailSenderAddress(),
-            to: toEmail,
+            to: toEmails.length === 1 ? toEmails[0] : toEmails,
             subject,
             text: body,
         };
@@ -391,6 +432,7 @@ module.exports = {
     getReworkEmailTransport,
     getReworkEmailSenderAddress,
     insertReworkEmailRow,
+    normalizeToEmails,
     normalizeCcEmails,
     buildReworkEmailHtml,
     buildInlineImageCid,
