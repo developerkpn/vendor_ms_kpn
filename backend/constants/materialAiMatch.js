@@ -21,6 +21,10 @@ const AI_MATCH_DEFAULT_TIMEOUT_MS = 30000;
 const AI_MATCH_DEFAULT_TOP_K = 5;
 const AI_MATCH_MAX_TOP_K = 10;
 
+// Active Submit requests are only surfaced when similarity is high enough to
+// indicate a genuine duplicate; lower-scoring in-flight matches are noise.
+const AI_MATCH_REQUEST_MIN_SIMILARITY = 0.85;
+
 // Stored errors are for a support ticket, not a stack trace.
 const AI_MATCH_MAX_ERROR_LENGTH = 500;
 
@@ -30,8 +34,7 @@ const AI_MATCH_MAX_ERROR_LENGTH = 500;
 const AI_MATCH_MAX_PREVIEW_LINES = 10;
 
 // Where a recommendation comes from: an existing SAP material (mat_sap_data),
-// or a Create request in any status, from any requester, including another
-// line of the same batch. Catalogue rows lead; relevant requests follow.
+// or an active Submit Create request (including another line of the same batch).
 const AI_MATCH_SOURCE = Object.freeze({
     CATALOG: "catalog",
     REQUEST: "request",
@@ -44,6 +47,7 @@ module.exports = {
     AI_MATCH_DEFAULT_TIMEOUT_MS,
     AI_MATCH_DEFAULT_TOP_K,
     AI_MATCH_MAX_TOP_K,
+    AI_MATCH_REQUEST_MIN_SIMILARITY,
     AI_MATCH_MAX_ERROR_LENGTH,
     AI_MATCH_MAX_PREVIEW_LINES,
     AI_MATCH_SOURCE,

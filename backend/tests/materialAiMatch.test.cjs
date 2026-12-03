@@ -990,7 +990,7 @@ test("sanitizeRequesterReview only accepts an explicit confirmation and caps the
 test("recommendation descriptions and source flags survive storage and DTO reads", () => {
   const recs = service.normalizeRecommendations([
     { code: "969.202.174", name: "KIT", desc: "  CHAMBER\nSTACK CR 10-16 GRUNDFOS ", similarity: 0.987, match_type: "PART NUMBER", retired: true },
-    { code: "1000000071", name: "KIT", desc: "CHAMBER STACK", source: "request", request_status: "Submit" },
+    { code: "1000000071", name: "KIT", desc: "CHAMBER STACK", similarity: 0.9, source: "request", request_status: "Submit" },
   ]);
   const dto = service.matchRowToDto({ status: "DONE", recommendations: JSON.stringify(recs) });
   assert.equal(dto.recommendations[0].desc, "CHAMBER STACK CR 10-16 GRUNDFOS");
@@ -1547,20 +1547,50 @@ test("single and mass runs classify matches relative to the requester and leave 
 
 test("request material details survive AI normalization, storage and review without unrelated private fields", () => {
   const [recommendation] = service.normalizeRecommendations([{
-    code: "REQ1", name: "PUMP", desc: "LONG TEXT", source: "request", request_scope: "other_user",
-    request_status: "DONE", request_details: {
-      requestNo: "REQ1", materialCode: "910.016.001", requesterName: " Bob ", status: "DONE",
+    code: "REQ1", name: "PUMP", desc: "LONG TEXT", similarity: 0.92, source: "request", request_scope: "other_user",
+    request_status: "Submit", request_details: {
+      requestNo: "REQ1", materialCode: "", requesterName: " Bob ", status: "Submit",
       email: "private@example.test", attachments: ["private-file"], description: "not used",
     },
   }]);
   assert.equal(recommendation.requestScope, "other_user");
   assert.equal(recommendation.requestDetails.requesterName, "Bob");
-  assert.equal(recommendation.requestDetails.materialCode, "910.016.001");
+  assert.equal(recommendation.requestDetails.status, "Submit");
   assert.ok(!JSON.stringify(recommendation).includes("private"));
   const review = service.sanitizeRequesterReview({ confirmedNew: true, recommendations: [recommendation] });
   assert.deepEqual(review.recommendations[0].requestDetails, recommendation.requestDetails);
   const saved = service.matchRowToDto({ recommendations: [recommendation] });
   assert.deepEqual(saved.recommendations[0].requestDetails, recommendation.requestDetails);
+});
+
+test("filterRecommendations drops DONE without SAP code, promotes DONE with SAP code, and requires high similarity for Submit", () => {
+  const normalized = service.normalizeRecommendations([
+    { code: "910.016.001", name: "PUMP A", similarity: 0.95, source: "catalog" },
+    { code: "1000000277", name: "PUMP A", similarity: 0.91, source: "request", request_scope: "other_user", request_status: "DONE", request_details: { requestNo: "1000000277", materialCode: "910.016.001", status: "DONE" } },
+    { code: "1000000278", name: "TRANSFORMER", similarity: 0.88, source: "request", request_scope: "other_user", request_status: "DONE", request_details: { requestNo: "1000000278", materialCode: "920.555.001", status: "DONE" } },
+    { code: "1000000279", name: "NO CODE DONE", similarity: 0.93, source: "request", request_scope: "other_user", request_status: "DONE", request_details: { requestNo: "1000000279", materialCode: "", status: "DONE" } },
+    { code: "1000000280", name: "LOW SUBMIT", similarity: 0.77, source: "request", request_scope: "other_user", request_status: "Submit", request_details: { requestNo: "1000000280", status: "Submit" } },
+    { code: "1000000281", name: "HIGH SUBMIT", similarity: 0.90, source: "request", request_scope: "other_user", request_status: "Submit", request_details: { requestNo: "1000000281", status: "Submit" } },
+    { code: "Baris 2", name: "SAME BATCH", similarity: 0.72, source: "request", request_scope: "same_batch", request_status: "this request", request_details: { requestNo: "Baris 2", status: "this request" } },
+    { code: "1000000282", name: "REJECTED", similarity: 0.96, source: "request", request_scope: "other_user", request_status: "Rejected", request_details: { requestNo: "1000000282", status: "Rejected" } },
+  ]);
+  const filtered = service.filterRecommendations(normalized, { minRequestSimilarity: 0.85 });
+  assert.deepEqual(
+    filtered.map(item => [item.rank, item.code, item.source, item.requestStatus]),
+    [
+      [1, "910.016.001", "catalog", ""],
+      [2, "920.555.001", "catalog", ""],
+      [3, "1000000281", "request", "Submit"],
+      [4, "Baris 2", "request", "this request"],
+    ]
+  );
+  const dto = service.matchRowToDto({
+    status: "DONE",
+    top_similarity: 0.93,
+    recommendations: JSON.stringify([normalized[3], normalized[4]]),
+  });
+  assert.deepEqual(dto.recommendations, []);
+  assert.equal(dto.topSimilarity, null);
 });
 
 test("AI candidate payload includes material details and scope, but no owner ID, email or attachments", async () => {
