@@ -12,9 +12,10 @@
  * Pact at all and UPS/DWS have no Ethical Code — that is the master data, not
  * an omission.
  *
- * Codes with no AI counterpart (A003 KTP, A007, A008, A011, A012, A013, X002,
- * X005, X099) are absent on purpose: sending them would just burn a slot
- * against the 20-document cap and confuse the scorer.
+ * Codes with no AI counterpart (A003 KTP, A007, A008, A011, A012, A013,
+ * A014–A016 Bukti Verifikasi Lapangan, X002, X005, X099) are absent on
+ * purpose: sending them would just burn a slot against the 20-document cap and
+ * confuse the scorer.
  */
 
 // The exact strings the service accepts. Anything else comes back as a 400
