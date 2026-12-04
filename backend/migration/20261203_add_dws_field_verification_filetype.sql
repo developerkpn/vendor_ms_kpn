@@ -1,5 +1,6 @@
 -- Add "Bukti Verifikasi Lapangan" attachment types (A014, A015, A016) for BU Downstream (DWS)
--- scoped to internal user / Procurement Staff (cur_pos = 'CREA', approval_role = 'STAFF') per FSD.
+-- available to both Vendor and Procurement Staff (cur_pos = 'INIT', approval_role = 'VENDOR'),
+-- matching existing UPS master data.
 
 INSERT INTO public.mst_file_type (
     file_code,
@@ -28,11 +29,11 @@ SELECT
     true,
     true,
     v.is_mandatory,
-    'CREA',
-    'Bukti lapangan atau dokumen pendukung lain untuk membuktikan eksitensi perusahaan',
-    'Field proof or other supporting document to proof company existence',
+    'INIT',
+    'Bukti lapangan atau dokumen pendukung lain untuk membuktikan eksistensi perusahaan',
+    'Field proof or other supporting document to prove company existence',
     'DWS',
-    'STAFF',
+    'VENDOR',
     NULL,
     NULL,
     NULL,
@@ -53,8 +54,8 @@ WHERE NOT EXISTS (
 ORDER BY v.seq;
 
 UPDATE public.mst_file_type
-SET cur_pos = 'CREA',
-    approval_role = 'STAFF'
+SET cur_pos = 'INIT',
+    approval_role = 'VENDOR'
 WHERE bu_id = 'DWS'
   AND file_code IN ('A014', 'A015', 'A016')
-  AND (cur_pos IS DISTINCT FROM 'CREA' OR approval_role IS DISTINCT FROM 'STAFF');
+  AND (cur_pos IS DISTINCT FROM 'INIT' OR approval_role IS DISTINCT FROM 'VENDOR');

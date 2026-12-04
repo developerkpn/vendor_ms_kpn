@@ -7,7 +7,7 @@ const db = require("../config/connection");
 const Master = require("../models/MasterModel");
 const { mapFileCodeToAiType } = require("../constants/aiValidation");
 
-test("DWS field verification migration defines idempotent STAFF-scoped A014–A016 rows", () => {
+test("DWS field verification migration defines idempotent VENDOR+STAFF (INIT/VENDOR) A014–A016 rows", () => {
     const sqlPath = path.join(
         __dirname,
         "../migration/20261203_add_dws_field_verification_filetype.sql"
@@ -18,9 +18,9 @@ test("DWS field verification migration defines idempotent STAFF-scoped A014–A0
     assert.match(sql, /\(1,\s*'A014',\s*'Bukti Verifikasi Lapangan – 1',\s*true\)/);
     assert.match(sql, /\(2,\s*'A015',\s*'Bukti Verifikasi Lapangan – 2',\s*false\)/);
     assert.match(sql, /\(3,\s*'A016',\s*'Bukti Verifikasi Lapangan – 3',\s*false\)/);
-    assert.match(sql, /'CREA'/);
+    assert.match(sql, /'INIT'/);
     assert.match(sql, /'DWS'/);
-    assert.match(sql, /'STAFF'/);
+    assert.match(sql, /'VENDOR'/);
     assert.match(sql, /WHERE NOT EXISTS/i);
 });
 
@@ -30,7 +30,7 @@ test("mapFileCodeToAiType excludes DWS field verification codes A014–A016 from
     assert.equal(mapFileCodeToAiType("DWS", "A016"), null);
 });
 
-test("Master.GetFileType hides STAFF-only DWS field verification types from VENDOR and exposes them to STAFF", async () => {
+test("Master.GetFileType exposes DWS field verification types to both VENDOR and STAFF", async () => {
     const originalConnect = db.connect;
     const captured = [];
     const dwsRows = [
@@ -44,30 +44,39 @@ test("Master.GetFileType hides STAFF-only DWS field verification types from VEND
             need_exp_date: false,
         },
         {
+            file_code: "A011",
+            file_type: "Justification Form",
+            is_mandatory: true,
+            approval_role: "STAFF",
+            help: null,
+            helpen: null,
+            need_exp_date: false,
+        },
+        {
             file_code: "A014",
             file_type: "Bukti Verifikasi Lapangan – 1",
             is_mandatory: true,
-            approval_role: "STAFF",
-            help: "Bukti lapangan atau dokumen pendukung lain untuk membuktikan eksitensi perusahaan",
-            helpen: "Field proof or other supporting document to proof company existence",
+            approval_role: "VENDOR",
+            help: "Bukti lapangan atau dokumen pendukung lain untuk membuktikan eksistensi perusahaan",
+            helpen: "Field proof or other supporting document to prove company existence",
             need_exp_date: false,
         },
         {
             file_code: "A015",
             file_type: "Bukti Verifikasi Lapangan – 2",
             is_mandatory: false,
-            approval_role: "STAFF",
-            help: "Bukti lapangan atau dokumen pendukung lain untuk membuktikan eksitensi perusahaan",
-            helpen: "Field proof or other supporting document to proof company existence",
+            approval_role: "VENDOR",
+            help: "Bukti lapangan atau dokumen pendukung lain untuk membuktikan eksistensi perusahaan",
+            helpen: "Field proof or other supporting document to prove company existence",
             need_exp_date: false,
         },
         {
             file_code: "A016",
             file_type: "Bukti Verifikasi Lapangan – 3",
             is_mandatory: false,
-            approval_role: "STAFF",
-            help: "Bukti lapangan atau dokumen pendukung lain untuk membuktikan eksitensi perusahaan",
-            helpen: "Field proof or other supporting document to proof company existence",
+            approval_role: "VENDOR",
+            help: "Bukti lapangan atau dokumen pendukung lain untuk membuktikan eksistensi perusahaan",
+            helpen: "Field proof or other supporting document to prove company existence",
             need_exp_date: false,
         },
     ];
@@ -96,7 +105,7 @@ test("Master.GetFileType hides STAFF-only DWS field verification types from VEND
         assert.deepEqual(captured[0].params, [true, true, "DWS", "VENDOR"]);
         assert.deepEqual(
             vendorRows.map(r => r.file_code),
-            ["A005"]
+            ["A005", "A014", "A015", "A016"]
         );
 
         const staffRows = await Master.GetFileType({
@@ -112,7 +121,7 @@ test("Master.GetFileType hides STAFF-only DWS field verification types from VEND
         );
         assert.deepEqual(
             staffRows.map(r => r.file_code),
-            ["A005", "A014", "A015", "A016"]
+            ["A005", "A011", "A014", "A015", "A016"]
         );
     } finally {
         db.connect = originalConnect;
