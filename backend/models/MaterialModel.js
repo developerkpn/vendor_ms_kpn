@@ -21,6 +21,66 @@ function parseWildcardSearch(term) {
     return { isWildcard: true, segments };
 }
 
+// What a material search reads: every searchable column, joined with spaces.
+// mat_sap_data_search_trgm_idx (pg_trgm, migration
+// 20261207_material_search_trgm_index.sql) is built on exactly this
+// expression, so `ILIKE '%word%'` against it is an index lookup instead of a
+// pass over all ~130k materials. Change the two together.
+const MATERIAL_SEARCH_TEXT_SQL = `(COALESCE(m.code, '') || ' ' || COALESCE(m.name, '') || ' ' || COALESCE(m.description, '') || ' ' || COALESCE(m.long_text, '') || ' ' || COALESCE(m.unit_of_measurement, '') || ' ' || COALESCE(m.alias1, '') || ' ' || COALESCE(m.alias2, '') || ' ' || COALESCE(m.alias3, ''))`;
+
+// The full-text half: the expression of mat_sap_data_search_idx, unchanged.
+// It adds stemmed prefix matches ("batteries" finds BATTERY). The unit of
+// measurement stays out because the index has none: one extra column and
+// Postgres ignores the index and runs to_tsvector on every row. The substring
+// half above still searches the unit.
+const MATERIAL_SEARCH_TSVECTOR_SQL = `to_tsvector('english', COALESCE(m.name, '') || ' ' || COALESCE(m.description, '') || ' ' || COALESCE(m.long_text, '') || ' ' || COALESCE(m.alias1, '') || ' ' || COALESCE(m.alias2, '') || ' ' || COALESCE(m.alias3, '') || ' ' || COALESCE(m.code, ''))`;
+
+// A trigram index needs three characters to look anything up.
+const TRIGRAM_MIN_LENGTH = 3;
+
+// Turns each part into an `ILIKE '%part%'` on the search text and joins them
+// with `joiner`. One ILIKE per part rather than ILIKE ALL/ANY(array): a GIN
+// index cannot answer an array comparison. Appends the patterns to `params`.
+function buildMaterialSubstringCondition(parts, params, joiner = "AND") {
+    if (parts.length === 0) return "TRUE";
+    const conditions = parts.map(part => {
+        params.push(`%${part}%`);
+        return `${MATERIAL_SEARCH_TEXT_SQL} ILIKE $${params.length}`;
+    });
+    return `(${conditions.join(` ${joiner} `)})`;
+}
+
+// A plain (non-wildcard) search: every word appears somewhere in the
+// material, or the words match as full-text prefixes. Returns the condition
+// and the placeholder of its tsquery, or null when full text is left out.
+function buildMaterialSearchCondition(searchTerm, params) {
+    const words = String(searchTerm || "").trim().split(/\s+/).filter(Boolean);
+    const substring = buildMaterialSubstringCondition(words, params);
+    // With only short words neither index can help, every row is read
+    // anyway, and running to_tsvector on each of them is what cost seconds.
+    if (!words.some(word => word.length >= TRIGRAM_MIN_LENGTH)) {
+        return { condition: substring, tsQueryParam: null };
+    }
+    params.push(words.map(word => `${word}:*`).join(" & "));
+    const tsQueryParam = `$${params.length}`;
+    return {
+        condition: `(${MATERIAL_SEARCH_TSVECTOR_SQL} @@ to_tsquery('english', ${tsQueryParam}) OR ${substring})`,
+        tsQueryParam,
+    };
+}
+
+// ts_rank_cd of a search, or 0 when it has no full-text half.
+function materialSearchRankSql(tsQueryParam) {
+    if (!tsQueryParam) return "0";
+    return `ts_rank_cd(
+        setweight(to_tsvector(COALESCE(m.name, '')), 'A') ||
+        setweight(to_tsvector(COALESCE(m.description, '')), 'B') ||
+        setweight(to_tsvector(COALESCE(m.long_text, '') || ' ' || COALESCE(m.unit_of_measurement, '')), 'C') ||
+        setweight(to_tsvector(COALESCE(m.alias1, '')), 'D'),
+        to_tsquery('english', ${tsQueryParam})
+    )`;
+}
+
 // Material Excel export. The workbook is streamed to the caller's response as
 // it is built, so the pieces below are written to be used one page at a time
 // rather than over a whole result set.
@@ -58,21 +118,11 @@ function buildMaterialExportBatchQuery(
         const safeSearchTerm = String(searchTerm || "").trim();
         const wildcard = parseWildcardSearch(safeSearchTerm);
 
-        const searchableFields = [
-            "m.code",
-            "m.name",
-            "COALESCE(m.description, '')",
-            "COALESCE(m.long_text, '')",
-            "COALESCE(m.unit_of_measurement, '')",
-            "COALESCE(m.alias1, '')",
-            "COALESCE(m.alias2, '')",
-            "COALESCE(m.alias3, '')",
-        ];
-
         if (wildcard) {
-            const params = [...wildcard.segments];
-            const ilikePatterns = wildcard.segments.map(
-                (_, i) => `'%' || $${i + 1} || '%'`
+            const params = [];
+            const searchCondition = buildMaterialSubstringCondition(
+                wildcard.segments,
+                params
             );
             let groupClause = "";
             if (groupId) {
@@ -122,7 +172,7 @@ function buildMaterialExportBatchQuery(
                 JOIN mat_item_group mig ON mis.item_group_id = mig.id
                 LEFT JOIN ${MATERIAL_PEOPLE_SQL} u ON m.created_by = u.user_id
                 WHERE (m.dffromclient IS NULL OR m.dffromclient = false)
-                AND CONCAT_WS(' ', ${searchableFields.join(", ")}) ILIKE ALL(ARRAY[${ilikePatterns.join(", ")}])
+                AND ${searchCondition}
                 ${groupClause}
                 ${keysetClause}
                 ORDER BY m.code ASC, m.name ASC
@@ -130,13 +180,8 @@ function buildMaterialExportBatchQuery(
             return { sql, params };
         }
 
-        const toTsQuery = input =>
-            input
-                .trim()
-                .split(/\s+/)
-                .map(word => `${word}:*`)
-                .join(" & ");
-        const params = [toTsQuery(safeSearchTerm), safeSearchTerm];
+        const params = [];
+        const search = buildMaterialSearchCondition(safeSearchTerm, params);
         let groupClause = "";
         if (groupId) {
             params.push(groupId);
@@ -185,22 +230,7 @@ function buildMaterialExportBatchQuery(
             JOIN mat_item_group mig ON mis.item_group_id = mig.id
             LEFT JOIN ${MATERIAL_PEOPLE_SQL} u ON m.created_by = u.user_id
             WHERE (m.dffromclient IS NULL OR m.dffromclient = false)
-            AND (
-                to_tsvector('english', COALESCE(m.name, '') || ' ' || COALESCE(m.description, '') || ' ' || COALESCE(m.long_text, '') || ' ' || COALESCE(m.unit_of_measurement, '') || ' ' || COALESCE(m.alias1, '') || ' ' || COALESCE(m.alias2, '') || ' ' || COALESCE(m.alias3, '') || ' ' || COALESCE(m.code, '')) @@ to_tsquery('english', $1)
-                OR (
-                    SELECT bool_and(
-                        m.code ILIKE '%' || word || '%'
-                        OR m.name ILIKE '%' || word || '%'
-                        OR m.description ILIKE '%' || word || '%'
-                        OR m.long_text ILIKE '%' || word || '%'
-                        OR COALESCE(m.unit_of_measurement, '') ILIKE '%' || word || '%'
-                        OR m.alias1 ILIKE '%' || word || '%'
-                        OR m.alias2 ILIKE '%' || word || '%'
-                        OR m.alias3 ILIKE '%' || word || '%'
-                    )
-                    FROM unnest(string_to_array($2, ' ')) AS word
-                )
-            )
+            AND ${search.condition}
             ${groupClause}
             ${keysetClause}
             ORDER BY m.code ASC, m.name ASC
@@ -1187,30 +1217,20 @@ const Material = {
                 const wildcard = parseWildcardSearch(safeSearchTerm);
                 const isSearch = safeSearchTerm.length > 0;
 
-                const searchableFields = [
-                    "m.code",
-                    "m.name",
-                    "COALESCE(m.description, '')",
-                    "COALESCE(m.long_text, '')",
-                    "COALESCE(m.unit_of_measurement, '')",
-                    "COALESCE(m.alias1, '')",
-                    "COALESCE(m.alias2, '')",
-                    "COALESCE(m.alias3, '')",
-                ];
-
                 let totalCount = 0;
                 let materialsQueryResult = [];
                 if (isSearch) {
                     if (wildcard) {
-                        const ilikePatterns = wildcard.segments.map(
-                            (_, i) => `'%' || $${i + 1} || '%'`
+                        const wildcardParams = [];
+                        const searchCondition = buildMaterialSubstringCondition(
+                            wildcard.segments,
+                            wildcardParams
                         );
-                        const wildcardParams = [...wildcard.segments];
 
                         const countRes = await client.query(
                             `SELECT COUNT(*) AS total
                             FROM mat_sap_data m
-                            WHERE CONCAT_WS(' ', ${searchableFields.join(", ")}) ILIKE ALL(ARRAY[${ilikePatterns.join(", ")}])`,
+                            WHERE ${searchCondition}`,
                             wildcardParams
                         );
                         totalCount = parseInt(countRes.rows[0].total);
@@ -1254,44 +1274,33 @@ const Material = {
                             JOIN mat_item_sub_group mis ON m.material_sub_group_id = mis.id
                             JOIN mat_item_group mig ON mis.item_group_id = mig.id
                             LEFT JOIN ${MATERIAL_PEOPLE_SQL} u ON m.created_by = u.user_id
-                            WHERE CONCAT_WS(' ', ${searchableFields.join(", ")}) ILIKE ALL(ARRAY[${ilikePatterns.join(", ")}])
+                            WHERE ${searchCondition}
                             ORDER BY ${sorting_q}m.code ASC, m.name ASC
                             LIMIT $${wildcardParams.length + 1} OFFSET $${wildcardParams.length + 2}`,
                             [...wildcardParams, pageSize, offset]
                         );
                         materialsQueryResult = result.rows;
                     } else {
-                        const toTsQuery = input =>
-                            input
-                                .trim()
-                                .split(/\s+/)
-                                .map(word => `${word}:*`)
-                                .join(" & ");
-                        const tsQuery = toTsQuery(safeSearchTerm);
-                        const ilikeExact = safeSearchTerm;
-                        const ilikePartial = `%${safeSearchTerm}%`;
+                        const searchParams = [];
+                        const search = buildMaterialSearchCondition(
+                            safeSearchTerm,
+                            searchParams
+                        );
                         const countRes = await client.query(
                             `SELECT COUNT(*) AS total
                             FROM mat_sap_data m
-                            WHERE (
-                                to_tsvector('english', COALESCE(m.name, '') || ' ' || COALESCE(m.description, '') || ' ' || COALESCE(m.long_text, '') || ' ' || COALESCE(m.unit_of_measurement, '') || ' ' || COALESCE(m.alias1, '') || ' ' || COALESCE(m.alias2, '') || ' ' || COALESCE(m.alias3, '') || ' ' || COALESCE(m.code, '')) @@ to_tsquery('english', $1)
-                                OR (
-                                    SELECT bool_and(
-                                        m.code ILIKE '%' || word || '%'
-                                        OR m.name ILIKE '%' || word || '%'
-                                        OR m.description ILIKE '%' || word || '%'
-                                        OR m.long_text ILIKE '%' || word || '%'
-                                        OR COALESCE(m.unit_of_measurement, '') ILIKE '%' || word || '%'
-                                        OR m.alias1 ILIKE '%' || word || '%'
-                                        OR m.alias2 ILIKE '%' || word || '%'
-                                        OR m.alias3 ILIKE '%' || word || '%'
-                                    )
-                                    FROM unnest(string_to_array($2, ' ')) AS word
-                                )
-                            )`,
-                            [tsQuery, safeSearchTerm]
+                            WHERE ${search.condition}`,
+                            searchParams
                         );
                         totalCount = parseInt(countRes.rows[0].total);
+                        const pageParams = [
+                            ...searchParams,
+                            safeSearchTerm,
+                            `%${safeSearchTerm}%`,
+                            pageSize,
+                            offset,
+                        ];
+                        const exactIdx = searchParams.length + 1;
                         const result = await client.query(
                             `SELECT
                                 m.id,
@@ -1327,40 +1336,19 @@ const Material = {
                                 mig.id AS "groupId",
                                 mig.code AS "groupCode",
                                 mig.name AS "groupName",
-                                ts_rank_cd(
-                                    setweight(to_tsvector(COALESCE(m.name, '')), 'A') ||
-                                    setweight(to_tsvector(COALESCE(m.description, '')), 'B') ||
-                                    setweight(to_tsvector(COALESCE(m.long_text, '') || ' ' || COALESCE(m.unit_of_measurement, '')), 'C') ||
-                                    setweight(to_tsvector(COALESCE(m.alias1, '')), 'D'),
-                                    to_tsquery('english', $1)
-                                ) AS rank,
+                                ${materialSearchRankSql(search.tsQueryParam)} AS rank,
                                 CASE
-                                    WHEN m.code ILIKE $2 THEN 1
-                                    WHEN m.code ILIKE $4 THEN 2
+                                    WHEN m.code ILIKE $${exactIdx} THEN 1
+                                    WHEN m.code ILIKE $${exactIdx + 1} THEN 2
                                     ELSE 3
                                 END AS code_match_rank
                             FROM mat_sap_data m
                             JOIN mat_item_sub_group mis ON m.material_sub_group_id = mis.id
                             JOIN mat_item_group mig ON mis.item_group_id = mig.id
                             LEFT JOIN ${MATERIAL_PEOPLE_SQL} u ON m.created_by = u.user_id
-                            WHERE (
-                                to_tsvector('english', COALESCE(m.name, '') || ' ' || COALESCE(m.description, '') || ' ' || COALESCE(m.long_text, '') || ' ' || COALESCE(m.unit_of_measurement, '') || ' ' || COALESCE(m.alias1, '') || ' ' || COALESCE(m.alias2, '') || ' ' || COALESCE(m.alias3, '') || ' ' || COALESCE(m.code, '')) @@ to_tsquery('english', $1)
-                                OR (
-                                    SELECT bool_and(
-                                        m.code ILIKE '%' || word || '%'
-                                        OR m.name ILIKE '%' || word || '%'
-                                        OR m.description ILIKE '%' || word || '%'
-                                        OR m.long_text ILIKE '%' || word || '%'
-                                        OR COALESCE(m.unit_of_measurement, '') ILIKE '%' || word || '%'
-                                        OR m.alias1 ILIKE '%' || word || '%'
-                                        OR m.alias2 ILIKE '%' || word || '%'
-                                        OR m.alias3 ILIKE '%' || word || '%'
-                                    )
-                                    FROM unnest(string_to_array($3, ' ')) AS word
-                                )
-                            ) ORDER BY ${sorting_q}code_match_rank, rank DESC, m.name ASC
-                            LIMIT $5 OFFSET $6`,
-                            [tsQuery, ilikeExact, safeSearchTerm, ilikePartial, pageSize, offset]
+                            WHERE ${search.condition} ORDER BY ${sorting_q}code_match_rank, rank DESC, m.name ASC
+                            LIMIT $${exactIdx + 2} OFFSET $${exactIdx + 3}`,
+                            pageParams
                         );
                         materialsQueryResult = result.rows;
                     }
@@ -1475,25 +1463,15 @@ const Material = {
                 const wildcard = parseWildcardSearch(safeSearchTerm);
                 const isSearch = safeSearchTerm.length > 0;
 
-                const searchableFields = [
-                    "m.code",
-                    "m.name",
-                    "COALESCE(m.description, '')",
-                    "COALESCE(m.long_text, '')",
-                    "COALESCE(m.unit_of_measurement, '')",
-                    "COALESCE(m.alias1, '')",
-                    "COALESCE(m.alias2, '')",
-                    "COALESCE(m.alias3, '')",
-                ];
-
                 let totalCount = 0;
                 let materialsQueryResult = [];
                 if (isSearch) {
                     if (wildcard) {
-                        const ilikePatterns = wildcard.segments.map(
-                            (_, i) => `'%' || $${i + 1} || '%'`
+                        const wildcardParams = [];
+                        const searchCondition = buildMaterialSubstringCondition(
+                            wildcard.segments,
+                            wildcardParams
                         );
-                        const wildcardParams = [...wildcard.segments];
                         const groupParamIdx = wildcardParams.length + 1;
 
                         const countRes = await client.query(
@@ -1502,7 +1480,7 @@ const Material = {
                             JOIN mat_item_sub_group mis ON m.material_sub_group_id = mis.id
                             JOIN mat_item_group mig ON mis.item_group_id = mig.id
                             WHERE (m.dffromclient IS NULL OR m.dffromclient = false)
-                            AND CONCAT_WS(' ', ${searchableFields.join(", ")}) ILIKE ALL(ARRAY[${ilikePatterns.join(", ")}])
+                            AND ${searchCondition}
                             ${groupId ? ` AND mig.id = $${groupParamIdx}` : ""}`,
                             groupId ? [...wildcardParams, groupId] : wildcardParams
                         );
@@ -1562,7 +1540,7 @@ const Material = {
                             JOIN mat_item_group mig ON mis.item_group_id = mig.id
                             LEFT JOIN ${MATERIAL_PEOPLE_SQL} u ON m.created_by = u.user_id
                             WHERE (m.dffromclient IS NULL OR m.dffromclient = false)
-                            AND CONCAT_WS(' ', ${searchableFields.join(", ")}) ILIKE ALL(ARRAY[${ilikePatterns.join(", ")}])
+                            AND ${searchCondition}
                             ${groupId ? ` AND mig.id = $${wildcardParams.length + 1}` : ""}
                             ORDER BY ${sorting_q}m.code ASC, m.name ASC
                             LIMIT $${limitParamIdx} OFFSET $${limitParamIdx + 1}`,
@@ -1570,44 +1548,31 @@ const Material = {
                         );
                         materialsQueryResult = result.rows;
                     } else {
-                        const toTsQuery = input =>
-                            input
-                                .trim()
-                                .split(/\s+/)
-                                .map(word => `${word}:*`)
-                                .join(" & ");
-                        const tsQuery = toTsQuery(safeSearchTerm);
-                        const ilikeExact = safeSearchTerm;
-                        const ilikePartial = `%${safeSearchTerm}%`;
-                        const searchTermForTrgm = safeSearchTerm;
+                        const searchParams = [];
+                        const search = buildMaterialSearchCondition(
+                            safeSearchTerm,
+                            searchParams
+                        );
+                        const groupIdx = searchParams.length + 1;
                         const countRes = await client.query(
                             `SELECT COUNT(*) AS total
                             FROM mat_sap_data m
                             JOIN mat_item_sub_group mis ON m.material_sub_group_id = mis.id
                             JOIN mat_item_group mig ON mis.item_group_id = mig.id
                             WHERE (m.dffromclient IS NULL OR m.dffromclient = false)
-                            AND (
-                                to_tsvector('english', COALESCE(m.name, '') || ' ' || COALESCE(m.description, '') || ' ' || COALESCE(m.long_text, '') || ' ' || COALESCE(m.unit_of_measurement, '') || ' ' || COALESCE(m.alias1, '') || ' ' || COALESCE(m.alias2, '') || ' ' || COALESCE(m.alias3, '') || ' ' || COALESCE(m.code, '')) @@ to_tsquery('english', $1)
-                                OR (
-                                    SELECT bool_and(
-                                        m.code ILIKE '%' || word || '%'
-                                        OR m.name ILIKE '%' || word || '%'
-                                        OR m.description ILIKE '%' || word || '%'
-                                        OR m.long_text ILIKE '%' || word || '%'
-                                        OR COALESCE(m.unit_of_measurement, '') ILIKE '%' || word || '%'
-                                        OR m.alias1 ILIKE '%' || word || '%'
-                                        OR m.alias2 ILIKE '%' || word || '%'
-                                        OR m.alias3 ILIKE '%' || word || '%'
-                                    )
-                                    FROM unnest(string_to_array($2, ' ')) AS word
-                                )
-                            )
-                            ${groupId ? " AND mig.id = $3" : ""}`,
-                            groupId
-                                ? [tsQuery, searchTermForTrgm, groupId]
-                                : [tsQuery, searchTermForTrgm]
+                            AND ${search.condition}
+                            ${groupId ? ` AND mig.id = $${groupIdx}` : ""}`,
+                            groupId ? [...searchParams, groupId] : searchParams
                         );
                         totalCount = parseInt(countRes.rows[0].total);
+                        const pageParams = [
+                            ...searchParams,
+                            safeSearchTerm,
+                            `%${safeSearchTerm}%`,
+                            pageSize,
+                            offset,
+                        ];
+                        const exactIdx = searchParams.length + 1;
                         const result = await client.query(
                             `SELECT
                                 m.id,
@@ -1645,16 +1610,10 @@ const Material = {
                                 mig.id AS "groupId",
                                 mig.code AS "groupCode",
                                 mig.name AS "groupName",
-                                ts_rank_cd(
-                                    setweight(to_tsvector(COALESCE(m.name, '')), 'A') ||
-                                    setweight(to_tsvector(COALESCE(m.description, '')), 'B') ||
-                                    setweight(to_tsvector(COALESCE(m.long_text, '') || ' ' || COALESCE(m.unit_of_measurement, '')), 'C') ||
-                                    setweight(to_tsvector(COALESCE(m.alias1, '')), 'D'),
-                                    to_tsquery('english', $1)
-                                ) AS rank,
+                                ${materialSearchRankSql(search.tsQueryParam)} AS rank,
                                 CASE
-                                    WHEN m.code ILIKE $2 THEN 1
-                                    WHEN m.code ILIKE $4 THEN 2
+                                    WHEN m.code ILIKE $${exactIdx} THEN 1
+                                    WHEN m.code ILIKE $${exactIdx + 1} THEN 2
                                     ELSE 3
                                 END AS code_match_rank
                             FROM mat_sap_data m
@@ -1662,43 +1621,11 @@ const Material = {
                             JOIN mat_item_group mig ON mis.item_group_id = mig.id
                             LEFT JOIN ${MATERIAL_PEOPLE_SQL} u ON m.created_by = u.user_id
                             WHERE (m.dffromclient IS NULL OR m.dffromclient = false)
-                            AND (
-                                to_tsvector('english', COALESCE(m.name, '') || ' ' || COALESCE(m.description, '') || ' ' || COALESCE(m.long_text, '') || ' ' || COALESCE(m.unit_of_measurement, '') || ' ' || COALESCE(m.alias1, '') || ' ' || COALESCE(m.alias2, '') || ' ' || COALESCE(m.alias3, '') || ' ' || COALESCE(m.code, '')) @@ to_tsquery('english', $1)
-                                OR (
-                                    SELECT bool_and(
-                                        m.code ILIKE '%' || word || '%'
-                                        OR m.name ILIKE '%' || word || '%'
-                                        OR m.description ILIKE '%' || word || '%'
-                                        OR m.long_text ILIKE '%' || word || '%'
-                                        OR COALESCE(m.unit_of_measurement, '') ILIKE '%' || word || '%'
-                                        OR m.alias1 ILIKE '%' || word || '%'
-                                        OR m.alias2 ILIKE '%' || word || '%'
-                                        OR m.alias3 ILIKE '%' || word || '%'
-                                    )
-                                    FROM unnest(string_to_array($3, ' ')) AS word
-                                )
-                            )
-                            ${groupId ? " AND mig.id = $7" : ""}
+                            AND ${search.condition}
+                            ${groupId ? ` AND mig.id = $${exactIdx + 4}` : ""}
                             ORDER BY ${sorting_q}code_match_rank, rank DESC, m.name ASC
-                            LIMIT $5 OFFSET $6`,
-                            groupId
-                                ? [
-                                      tsQuery,
-                                      ilikeExact,
-                                      searchTermForTrgm,
-                                      ilikePartial,
-                                      pageSize,
-                                      offset,
-                                      groupId,
-                                  ]
-                                : [
-                                      tsQuery,
-                                      ilikeExact,
-                                      searchTermForTrgm,
-                                      ilikePartial,
-                                      pageSize,
-                                      offset,
-                                  ]
+                            LIMIT $${exactIdx + 2} OFFSET $${exactIdx + 3}`,
+                            groupId ? [...pageParams, groupId] : pageParams
                         );
                         materialsQueryResult = result.rows;
                     }
@@ -1805,27 +1732,15 @@ const Material = {
 
                 const wildcard = parseWildcardSearch(safeSearchTerm);
 
-                const searchableFields = [
-                    "m.code",
-                    "m.name",
-                    "COALESCE(m.description, '')",
-                    "COALESCE(m.long_text, '')",
-                    "COALESCE(m.unit_of_measurement, '')",
-                    "COALESCE(m.alias1, '')",
-                    "COALESCE(m.alias2, '')",
-                    "COALESCE(m.alias3, '')",
-                ];
-
                 let whereClause =
                     "(m.dffromclient IS NULL OR m.dffromclient = false)";
                 const params = [];
 
                 if (wildcard) {
-                    const ilikePatterns = wildcard.segments.map(
-                        (_, i) => `'%' || $${i + 1} || '%'`
-                    );
-                    params.push(...wildcard.segments);
-                    whereClause += ` AND CONCAT_WS(' ', ${searchableFields.join(", ")}) ILIKE ALL(ARRAY[${ilikePatterns.join(", ")}])`;
+                    whereClause += ` AND ${buildMaterialSubstringCondition(
+                        wildcard.segments,
+                        params
+                    )}`;
 
                     if (materialGroupCode) {
                         whereClause += ` AND mig.code = $${params.length + 1}`;
@@ -1862,26 +1777,16 @@ const Material = {
                 } else {
                     params.push(safeSearchTerm);
 
-                    const wordMatchClause = `(
-                        m.code ILIKE '%' || word || '%'
-                        OR m.name ILIKE '%' || word || '%'
-                        OR m.description ILIKE '%' || word || '%'
-                        OR m.long_text ILIKE '%' || word || '%'
-                        OR COALESCE(m.unit_of_measurement, '') ILIKE '%' || word || '%'
-                        OR m.alias1 ILIKE '%' || word || '%'
-                        OR m.alias2 ILIKE '%' || word || '%'
-                        OR m.alias3 ILIKE '%' || word || '%'
-                    )`;
-
-                    whereClause += ` AND (
-                        EXISTS (
-                            SELECT 1 FROM unnest(string_to_array($1, ' ')) AS word
-                            WHERE ${wordMatchClause}
-                        )
-                    )`;
+                    // Any word may match: suggestions widen, they do not narrow.
+                    // $1 stays the whole term for the ORDER BY below.
+                    whereClause += ` AND ${buildMaterialSubstringCondition(
+                        safeSearchTerm.split(" ").filter(Boolean),
+                        params,
+                        "OR"
+                    )}`;
 
                     if (materialGroupCode) {
-                        whereClause += ` AND mig.code = $2`;
+                        whereClause += ` AND mig.code = $${params.length + 1}`;
                         params.push(materialGroupCode);
                     }
 
