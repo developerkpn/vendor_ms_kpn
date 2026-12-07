@@ -33,6 +33,7 @@ const {
     AI_MATCH_DEFAULT_TIMEOUT_MS,
     AI_MATCH_DEFAULT_TOP_K,
     AI_MATCH_MAX_TOP_K,
+    AI_MATCH_REQUEST_MIN_SIMILARITY,
     AI_MATCH_MAX_ERROR_LENGTH,
     AI_MATCH_MAX_PREVIEW_LINES,
     AI_MATCH_SOURCE,
@@ -54,6 +55,10 @@ function getConfig() {
         parseInt(process.env.MATERIAL_AI_MATCH_TOP_K, 10) ||
         AI_MATCH_DEFAULT_TOP_K;
     const topK = Math.min(Math.max(rawTopK, 1), AI_MATCH_MAX_TOP_K);
+    const parsedMinReq = Number(process.env.MATERIAL_AI_MATCH_REQUEST_MIN_SIMILARITY);
+    const minRequestSimilarity = Number.isFinite(parsedMinReq)
+        ? Math.min(Math.max(parsedMinReq, 0), 1)
+        : AI_MATCH_REQUEST_MIN_SIMILARITY;
 
     return {
         enabled: process.env.MATERIAL_AI_MATCH_ENABLED === "true",
@@ -64,6 +69,7 @@ function getConfig() {
             Number(process.env.MATERIAL_AI_MATCH_TIMEOUT_MS) ||
             AI_MATCH_DEFAULT_TIMEOUT_MS,
         topK,
+        minRequestSimilarity,
     };
 }
 
@@ -171,6 +177,113 @@ function normalizeRecommendations(list, query) {
         // strings, down to the parentheses.
         matchType: item && item.match_type ? String(item.match_type) : "TEXT",
         ...describeSource(item),
+    }));
+}
+
+function extractBareRequestStatus(item) {
+    const detailStatus = normalizeText(
+        item?.requestDetails?.status ?? item?.request_details?.status
+    );
+    if (detailStatus) {
+        return detailStatus;
+    }
+    const raw = normalizeText(item?.requestStatus ?? item?.request_status);
+    if (!raw) {
+        return "";
+    }
+    const separatorIndex = raw.lastIndexOf("·");
+    const tail = separatorIndex >= 0 ? raw.slice(separatorIndex + 1) : raw;
+    return normalizeText(tail.split(",")[0]);
+}
+
+/**
+ * Applies the request-suggestion policy:
+ * - Catalog SAP rows and same-batch lines are kept.
+ * - DONE tickets with an assigned SAP materialCode are promoted to catalog rows
+ *   (showing only the SAP number, never the ticket number/MDM notice) and
+ *   deduplicated against existing catalog rows.
+ * - DONE tickets without a materialCode, and non-Submit statuses (Rejected,
+ *   Cancel, Draft, Rework), are dropped.
+ * - Active Submit tickets are kept only when similarity meets the threshold.
+ */
+function filterRecommendations(list, { minRequestSimilarity } = {}) {
+    if (!Array.isArray(list)) {
+        return [];
+    }
+    const floor = Number.isFinite(Number(minRequestSimilarity))
+        ? Number(minRequestSimilarity)
+        : module.exports.getConfig().minRequestSimilarity;
+
+    const kept = [];
+    const catalogByCode = new Map();
+
+    for (const item of list) {
+        if (!item || typeof item !== "object") {
+            continue;
+        }
+        if (item.source !== AI_MATCH_SOURCE.REQUEST) {
+            const codeKey = normalizeText(item.code).toUpperCase();
+            if (codeKey && catalogByCode.has(codeKey)) {
+                const existingIdx = catalogByCode.get(codeKey);
+                if ((item.similarity ?? 0) > (kept[existingIdx].similarity ?? 0)) {
+                    kept[existingIdx] = item;
+                }
+                continue;
+            }
+            if (codeKey) {
+                catalogByCode.set(codeKey, kept.length);
+            }
+            kept.push(item);
+            continue;
+        }
+
+        if (item.requestScope === "same_batch") {
+            kept.push(item);
+            continue;
+        }
+
+        const bareStatus = extractBareRequestStatus(item).toUpperCase();
+        if (bareStatus === "DONE") {
+            const sapCode = normalizeText(
+                item.requestDetails?.materialCode ?? item.request_details?.materialCode
+            );
+            if (!sapCode) {
+                continue;
+            }
+            const codeKey = sapCode.toUpperCase();
+            const promoted = {
+                rank: item.rank,
+                code: sapCode,
+                name: normalizeText(item.name),
+                desc: normalizeText(item.desc),
+                similarity: Number(item.similarity) || 0,
+                matchType: item.matchType || "TEXT",
+                source: AI_MATCH_SOURCE.CATALOG,
+                retired: Boolean(item.retired),
+                requestStatus: "",
+            };
+            if (catalogByCode.has(codeKey)) {
+                const existingIdx = catalogByCode.get(codeKey);
+                if (promoted.similarity > (kept[existingIdx].similarity ?? 0)) {
+                    kept[existingIdx] = promoted;
+                }
+                continue;
+            }
+            catalogByCode.set(codeKey, kept.length);
+            kept.push(promoted);
+            continue;
+        }
+
+        if (bareStatus === "SUBMIT" || !bareStatus) {
+            if ((Number(item.similarity) || 0) >= floor) {
+                kept.push(item);
+            }
+        }
+    }
+
+    return kept.map((item, index) => ({
+        ...item,
+        rank: index + 1,
     }));
 }
 
@@ -363,8 +476,11 @@ async function previewMatches(lines, { requesterId = null } = {}) {
                 topK: config.topK,
                 candidates: [...siblings, ...inFlight],
             });
-            const recommendations = module.exports.normalizeRecommendations(
-                data && data.recommendations, query
+            const recommendations = filterRecommendations(
+                module.exports.normalizeRecommendations(
+                    data && data.recommendations, query
+                ),
+                { minRequestSimilarity: config.minRequestSimilarity }
             );
             const entities = (data && data.entities) || {};
             results.push({
@@ -614,9 +730,10 @@ async function resolveMassClassifications(items) {
 }
 
 /**
- * Create requests across all requesters and statuses, including history.
- * The AI compares every row, with cached vectors, and only returns the best
- * two relevant requests. No newest-first cutoff may hide an older duplicate.
+ * Active Submit Create requests across all requesters. Completed (DONE)
+ * requests belong in the SAP catalog index and non-Submit statuses (Cancel,
+ * Rejected, Draft, Rework) are excluded so AI Check never surfaces stale or
+ * already-completed tickets as open-request suggestions.
  *
  * Each carries kind + id so a run can leave out the line it is matching.
  */
@@ -636,6 +753,7 @@ async function loadInFlightCandidates() {
                 LEFT JOIN mat_item_sub_group sg ON sg.id = s.material_sub_group_id
                     AND sg.item_group_id = s.material_group_id
                 WHERE s.ticket_type = $1
+                  AND UPPER(BTRIM(COALESCE(s.status, ''))) = 'SUBMIT'
                 UNION ALL
                 SELECT 'MASS', i.id, i.request_no, i.material_description,
                     concat_ws(' ', i.po_text, i.spesifikasi_tambahan),
@@ -646,6 +764,7 @@ async function loadInFlightCandidates() {
                 ${MASS_ITEM_GROUP_CODE_LATERAL_SQL}
                 ${MASS_ITEM_SUB_GROUP_CODE_LATERAL_SQL}
                 WHERE i.ticket_type = $1
+                  AND UPPER(BTRIM(COALESCE(i.status, ''))) = 'SUBMIT'
             ) r
             LEFT JOIN ${MATERIAL_PEOPLE_SQL} u ON u.user_id = r.requester_id
             WHERE btrim(coalesce(r.name, '')) <> ''
@@ -829,7 +948,20 @@ function matchRowToDto(row) {
     }
 
     const entities = parseJsonColumn(row.entities, {}) || {};
-    const recommendations = parseJsonColumn(row.recommendations, []) || [];
+    const rawRecommendations = parseJsonColumn(row.recommendations, []) || [];
+    const normalizedRecommendations = (Array.isArray(rawRecommendations)
+        ? rawRecommendations
+        : []
+    ).map((item, index) => ({
+        rank: Number(item && item.rank) || index + 1,
+        code: item && item.code ? String(item.code) : "",
+        name: item && item.name ? String(item.name) : "",
+        desc: normalizeText(item && (item.desc ?? item.description ?? item.long_text)),
+        similarity: roundSimilarity(item && item.similarity),
+        matchType: (item && item.matchType) || "TEXT",
+        ...describeSource(item),
+    }));
+    const recommendations = filterRecommendations(normalizedRecommendations);
 
     return {
         id: row.id,
@@ -852,19 +984,12 @@ function matchRowToDto(row) {
             category: Array.isArray(entities.category) ? entities.category : [],
             specs: Array.isArray(entities.specs) ? entities.specs : [],
         },
-        recommendations: (Array.isArray(recommendations)
-            ? recommendations
-            : []
-        ).map((item, index) => ({
-            rank: Number(item && item.rank) || index + 1,
-            code: item && item.code ? String(item.code) : "",
-            name: item && item.name ? String(item.name) : "",
-            desc: normalizeText(item && (item.desc ?? item.description ?? item.long_text)),
-            similarity: roundSimilarity(item && item.similarity),
-            matchType: (item && item.matchType) || "TEXT",
-            ...describeSource(item),
-        })),
-        topSimilarity: toNumberOrNull(row.top_similarity),
+        recommendations,
+        topSimilarity: recommendations.length
+            ? recommendations[0].similarity
+            : Array.isArray(rawRecommendations) && rawRecommendations.length > 0
+                ? null
+                : toNumberOrNull(row.top_similarity),
         latencyMs: toNumberOrNull(row.latency_ms),
         // What the requester answered before saving. null when no pre-save
         // check ran, which the dialog must not read as "confirmed".
@@ -927,8 +1052,11 @@ async function runSingleRequestMatch(requestId) {
                 topK: config.topK,
                 candidates,
             });
-            const recommendations = module.exports.normalizeRecommendations(
-                data && data.recommendations, query
+            const recommendations = filterRecommendations(
+                module.exports.normalizeRecommendations(
+                    data && data.recommendations, query
+                ),
+                { minRequestSimilarity: config.minRequestSimilarity }
             );
             const saved = await module.exports.upsertMatch({
                 requestKind: AI_MATCH_KIND.SINGLE,
@@ -1022,8 +1150,11 @@ async function runMassRequestMatch(massRequestId) {
                         item.id
                     ), item.requester_id, massRequestId),
                 });
-                const recommendations = module.exports.normalizeRecommendations(
-                    data && data.recommendations, query
+                const recommendations = filterRecommendations(
+                    module.exports.normalizeRecommendations(
+                        data && data.recommendations, query
+                    ),
+                    { minRequestSimilarity: config.minRequestSimilarity }
                 );
                 const saved = await module.exports.upsertMatch({
                     requestKind: AI_MATCH_KIND.MASS,
@@ -1149,6 +1280,7 @@ module.exports = {
     buildMassItemQuery,
     shouldMatchSingleRequest,
     normalizeRecommendations,
+    filterRecommendations,
     callRecommender,
     describeAiError,
     previewMatches,

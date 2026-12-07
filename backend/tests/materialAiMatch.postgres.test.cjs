@@ -73,17 +73,15 @@ test("AI matching resolves selected classifications consistently before and afte
     assert.deepEqual(unsaved.map(service.buildMassItemQuery).map(query => [query.groupCode, query.subgroupCode]), savedCodes);
 
     const candidates = await service.loadInFlightCandidates();
-    assert.equal(candidates.length, 8);
+    assert.equal(candidates.length, 5);
     const first = candidates.find(candidate => candidate.ref === "REQ101");
     assert.equal(first.groupCode, "910");
     assert.equal(first.subgroupCode, "016");
     assert.equal(first.requesterId, "user-a");
     assert.equal(first.requestDetails.requesterName, "Alice");
-    assert.equal(candidates.find(candidate => candidate.ref === "REQ102").requestDetails.requesterName, "Bob Manager");
-    const completed = candidates.find(candidate => candidate.ref === "REQ103");
-    assert.equal(completed.requestDetails.materialCode, "910.016.OLD");
-    assert.equal(completed.requestDetails.status, "DONE");
-    assert.ok(candidates.some(candidate => candidate.ref === "REQ104"));
+    assert.ok(!candidates.some(candidate => candidate.ref === "REQ102"));
+    assert.ok(!candidates.some(candidate => candidate.ref === "REQ103"));
+    assert.ok(!candidates.some(candidate => candidate.ref === "REQ104"));
     assert.ok(!candidates.some(candidate => candidate.ref === "REQ105"));
     assert.ok(!JSON.stringify(candidates).includes("private@example.test"));
     for (const [index, codes] of savedCodes.entries()) {
@@ -97,8 +95,7 @@ test("AI matching resolves selected classifications consistently before and afte
         'REQ' || (1000 + value), 'Submit', NULL, NOW(), 'user-a'
       FROM generate_series(1, 301) value`);
     const history = await service.loadInFlightCandidates();
-    assert.equal(history.length, 309);
-    assert.equal(history.at(-1).ref, "REQ103");
+    assert.equal(history.length, 306);
   } finally {
     pool.connect = originalConnect;
     await client.query("ROLLBACK").catch(() => {});
