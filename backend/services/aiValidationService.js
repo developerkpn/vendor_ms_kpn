@@ -144,17 +144,24 @@ async function loadVendorContext(client, ven_id) {
     // several, the oldest active one is the primary account.
     const { rows: bankRows } = await client.query(
         // ven_bank.bank_id points at a different master per BU: UPS/DWS store a
-        // numeric mst_bank.id ("191"), CG stores a cg_mst_bank.bank_code
-        // ("MEGAIDJA"). Joining only mst_bank sent every CG vendor an empty
-        // nama_bank, which the service scores HIGH — that is what happened on
-        // PRC-26080638. Try both masters and take whichever resolves.
+        // numeric mst_bank_sap.id ("194"), CG stores a cg_mst_bank.bank_code
+        // ("MEGAIDJA"). Try both masters and take whichever resolves — joining
+        // only the numeric one sent every CG vendor an empty nama_bank
+        // (PRC-26080638).
+        //
+        // It must be mst_bank_sap — the master the form dropdown, the e-mails
+        // and SAP all use — NOT the legacy mst_bank. The two reuse the same
+        // numeric ids for different banks (194 is BANK BCA in mst_bank_sap but
+        // BANK KEB HANA INDONESIA in mst_bank), so the wrong table sends the
+        // service a bank the vendor never chose, and it flags a CRITICAL
+        // mismatch against documents that are correct (PRC-26124834).
         `select
             vb.bankv_id,
             vb.bank_acc,
             vb.acc_hold,
             coalesce(mb.bank_name, cb.bank_name) as bank_name
         from ven_bank vb
-        left join mst_bank mb on mb.id::text = vb.bank_id::text
+        left join mst_bank_sap mb on mb.id::text = vb.bank_id::text
         left join cg_mst_bank cb on cb.bank_code = vb.bank_id
         where vb.ven_id = $1
           and vb.is_active is not false
