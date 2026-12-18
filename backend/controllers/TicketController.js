@@ -10,7 +10,6 @@ const path = require("path");
 const jwt = require("jsonwebtoken");
 const { isAxiosError } = require("axios");
 const MutexModel = require("../models/MutexModel");
-const { validateVendorTaxFields } = require("../helper/taxValidation");
 
 const TicketController = {};
 
@@ -226,14 +225,6 @@ TicketController.submitTicket = async (req, res) => {
 
 TicketController.submitTicketv2 = async (req, res) => {
     const { ticket_id, ven_detail, ven_banks, ven_files, is_draft } = req.body;
-    const taxValidation = validateVendorTaxFields(ven_detail, {
-        isDraft: Boolean(is_draft),
-    });
-    if (!taxValidation.valid) {
-        return res.status(400).send({
-            message: taxValidation.message,
-        });
-    }
     try {
         //lock transaction
         const user_id = req?.cookies?.user_id;
@@ -256,7 +247,7 @@ TicketController.submitTicketv2 = async (req, res) => {
         if (isAxiosError(error)) {
             message = error.response.data.message;
         }
-        res.status(500).send({
+        res.status(error?.statusCode || 500).send({
             message,
         });
     } finally {

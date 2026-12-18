@@ -12,6 +12,7 @@ const MutexModel = require("./MutexModel");
 const DBClientWrapper = require("../helper/DBClientWrapper");
 const EmailModel = require("./EmailModelv2");
 const aiValidationService = require("../services/aiValidationService");
+const { validateVendorTaxFields } = require("../helper/taxValidation");
 
 const Ticket = {
     async showAll({ is_active, ticket_state }) {
@@ -1069,6 +1070,28 @@ const Ticket = {
                 }
                 if (!ApprovalTrack.checkIsApproverAllowed(sess)) {
                     throw new Error("User not allowed to process");
+                }
+
+                const { rows: ruleRows } = await client.query(
+                    `select bu_id from ticket_rule where doctype = $1 limit 1`,
+                    [ApprovalTrack.ticket?.ticket_type]
+                );
+                const ticketBuId =
+                    ruleRows[0]?.bu_id ??
+                    ApprovalTrack.getApprovalStep("0")?.bu_id ??
+                    currentApprovalStep?.bu_id ??
+                    null;
+
+                const taxValidation = validateVendorTaxFields(ven_detail, {
+                    isDraft: is_draft !== false,
+                    buId: ticketBuId,
+                    step: currentApprovalStep,
+                    session: sess,
+                });
+                if (!taxValidation.valid) {
+                    const validationError = new Error(taxValidation.message);
+                    validationError.statusCode = 400;
+                    throw validationError;
                 }
 
                 //set detail vendor
