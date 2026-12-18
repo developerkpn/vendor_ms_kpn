@@ -619,6 +619,7 @@ const Emailer = {
                         v.postal,
                         v.email,
                         v.npwp,
+                        v.nitku,
                         v.ven_code,
                         upper(v.pay_mthd) as pay_mthd ,
                         concat(v.pay_term,

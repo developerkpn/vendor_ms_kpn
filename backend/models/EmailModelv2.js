@@ -61,6 +61,7 @@ EmailModel.GetDataDetailVendor = async (client, ticket_id) => {
                 v.postal,
                 v.email,
                 v.npwp,
+                v.nitku,
                 upper(v.pay_mthd) as pay_mthd ,
                 case
                 	when tr.bu_id = 'CG' then concat(cgpt.pay_term_desc, ' (', cgpt.pay_term_code, ')') 

@@ -247,7 +247,7 @@ TicketController.submitTicketv2 = async (req, res) => {
         if (isAxiosError(error)) {
             message = error.response.data.message;
         }
-        res.status(500).send({
+        res.status(error?.statusCode || 500).send({
             message,
         });
     } finally {
