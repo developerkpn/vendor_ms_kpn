@@ -231,3 +231,137 @@ test("validateVendorTaxFields skips validation on read-only approval steps so le
     assert.equal(res.valid, true);
     assert.equal(legacyPayload.is_new_npwp, false);
 });
+
+test("EmailGenv2 renders NITKU for non-CG approval and Coupa emails, not CG", () => {
+    const EmailGen = require("../helper/EmailGenv2");
+    const baseDetail = {
+        ticket_num: "VEN-26120001",
+        title: "COMPANY LOCAL",
+        local_ovs: "LOCAL",
+        name_1: "PT CONTOH",
+        kawasan_berikat: false,
+        street: "JL TEST",
+        street2: "",
+        street3: "",
+        street4: "",
+        country: "ID",
+        postal: "12345",
+        city: "JAKARTA",
+        npwp: "0123456789010000",
+        nitku: "0123456789010000000001",
+        pay_mthd: "BANK",
+        pay_term: "I30",
+        company: "1000 KPN",
+        purch_org: "1000",
+        ven_group: "3RD_PARTY",
+        ven_acc: "NON_TRADE",
+        ven_type: "MATERIAL",
+        used_tax: "P11A",
+        ven_class: "A",
+        limit_vendor: "",
+        lim_curr: "",
+        is_tender: false,
+        is_priority: false,
+        is_interest: false,
+        description: "Test",
+    };
+
+    const nonCgHtml = EmailGen.Submit_Manager(
+        "Approval",
+        baseDetail,
+        [],
+        "https://approve",
+        "https://reject"
+    );
+    assert.match(nonCgHtml, /NITKU/);
+    assert.match(nonCgHtml, /0123456789010000000001/);
+
+    const nonPkpHtml = EmailGen.Submit_Manager(
+        "Approval",
+        { ...baseDetail, nitku: "" },
+        [],
+        "https://approve",
+        "https://reject"
+    );
+    assert.match(nonPkpHtml, /NITKU[\s\S]*?>\s*-\s*<\/td>/);
+
+    const coupaHtml = EmailGen.Submit_Coupa(baseDetail, []);
+    assert.match(coupaHtml, /NITKU/);
+    assert.match(coupaHtml, /0123456789010000000001/);
+
+    const cgHtml = EmailGen.Submit_Manager_CG(
+        "Approval",
+        baseDetail,
+        [],
+        "https://approve",
+        "https://reject"
+    );
+    assert.doesNotMatch(cgHtml, /NITKU/);
+});
+
+test("ReportModel exports NITKU column in ticket position Excel report", async () => {
+    const ReportModel = require("../models/ReportModel");
+    const origSummary = ReportModel.GenerateSummaryTicketPosition;
+    const origDetail = ReportModel.GenerateDetailReportTicketPosition;
+    try {
+        ReportModel.GenerateSummaryTicketPosition = async () => ({
+            from: "2026-12-01",
+            to: "2026-12-18",
+            result: [],
+        });
+        ReportModel.GenerateDetailReportTicketPosition = async () => [
+            {
+                fullname: "Test Proc",
+                ticket_id: "VEN-26120001",
+                current_position: "Confirmed By MDM",
+                bu_id: "DWS",
+                dept_id: "PROC",
+                created_at: "2026-12-18",
+                updated_at: "2026-12-18",
+                rejected_by_mdm: 0,
+                name_1: "PT CONTOH",
+                badan_usaha: "PT",
+                ven_type: "MATERIAL",
+                telf_num: "123",
+                hp_num: "456",
+                email_office: "a@b.com",
+                email_pic: "b@b.com",
+                nama_pic: "PIC",
+                pic_jabatan: "Staff",
+                no_telf_pic: "789",
+                street: "JL TEST",
+                street2: "",
+                street3: "",
+                street4: "",
+                city: "JAKARTA",
+                postal: "12345",
+                ven_class: "",
+                bank_name: "BCA",
+                bank_curr: "IDR",
+                bank_acc: "123456",
+                acc_hold: "PT CONTOH",
+                npwp: "0123456789010000",
+                is_pkp: true,
+                nitku: "0123456789010000000001",
+            },
+        ];
+
+        const workbook = await ReportModel.ExportExcelSummaryTicketPosition(
+            "DWS",
+            "PROC",
+            "2026-12-01",
+            "2026-12-18"
+        );
+        const sheet = workbook.getWorksheet("Details");
+        assert.equal(sheet.getCell("AA1").value, "Tax Number");
+        assert.equal(sheet.getCell("AB1").value, "Status PKP");
+        assert.equal(sheet.getCell("AC1").value, "NITKU");
+        assert.equal(sheet.getCell("AA2").value, "0123456789010000");
+        assert.equal(sheet.getCell("AB2").value, true);
+        assert.equal(sheet.getCell("AC2").value, "0123456789010000000001");
+    } finally {
+        ReportModel.GenerateSummaryTicketPosition = origSummary;
+        ReportModel.GenerateDetailReportTicketPosition = origDetail;
+    }
+});
+

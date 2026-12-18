@@ -553,6 +553,14 @@ const ReportModel = {
                         width: 20,
                     },
                 ],
+                [
+                    "AC",
+                    {
+                        value: "nitku",
+                        label: "NITKU",
+                        width: 26,
+                    },
+                ],
             ]);
             let detailStart = 1;
             for (const [cell, item] of headerDetail) {
@@ -677,6 +685,7 @@ const ReportModel = {
                     v.ven_class,
                     v.ven_code,
                     v.npwp,
+                    v.nitku,
                     v.is_pkp,
                     mpc.prefix,
                     v.country,
