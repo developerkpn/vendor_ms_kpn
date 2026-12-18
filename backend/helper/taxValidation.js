@@ -65,7 +65,7 @@ function validateVendorTaxFields(
                 message: "Nomor NPWP harus tepat 16 digit angka",
             };
         }
-        if (nitku.length > 255) {
+        if (nitku.length > 40) {
             return {
                 valid: false,
                 message: "NITKU harus tepat 22 digit angka",

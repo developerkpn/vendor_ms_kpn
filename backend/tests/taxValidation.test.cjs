@@ -183,6 +183,17 @@ test("validateVendorTaxFields clears tax fields for overseas (OVS) vendors and s
         { isDraft: true, buId: "UPS", step: vendorStep }
     );
     assert.equal(oversizedDraft.valid, false);
+
+    const oversizedNitkuDraft = validateVendorTaxFields(
+        {
+            local_ovs: "LOCAL",
+            is_pkp: true,
+            npwp: "",
+            nitku: "0".repeat(41),
+        },
+        { isDraft: true, buId: "UPS", step: vendorStep }
+    );
+    assert.equal(oversizedNitkuDraft.valid, false);
 });
 
 test("validateVendorTaxFields skips validation for CG tickets completely", () => {
