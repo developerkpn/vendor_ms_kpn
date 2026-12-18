@@ -4829,6 +4829,14 @@ const Email = {
                             </tr>
                             <tr class="detail">
                                 <td width="20%" style="padding: 0.1em 2.5em">
+                                    NITKU
+                                </td>
+                                <td style="padding: 0.1em 2.5em">
+                                    : ${detail.nitku || "-"}
+                                </td>
+                            </tr>
+                            <tr class="detail">
+                                <td width="20%" style="padding: 0.1em 2.5em">
                                     Payment Method
                                 </td>
                                 <td style="padding: 0.1em 2.5em">

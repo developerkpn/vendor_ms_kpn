@@ -297,6 +297,17 @@ test("EmailGenv2 renders NITKU for non-CG approval and Coupa emails, not CG", ()
         "https://reject"
     );
     assert.doesNotMatch(cgHtml, /NITKU/);
+
+    const legacyEmail = require("../helper/generateemail");
+    const pajakHtml = legacyEmail.toNotifPajak(baseDetail, "1000001234");
+    assert.match(pajakHtml, /NITKU/);
+    assert.match(pajakHtml, /:\s*0123456789010000000001/);
+
+    const pajakEmptyHtml = legacyEmail.toNotifPajak(
+        { ...baseDetail, nitku: "" },
+        "1000001234"
+    );
+    assert.match(pajakEmptyHtml, /NITKU[\s\S]*?:\s*-\s*<\/td>/);
 });
 
 test("ReportModel exports NITKU column in ticket position Excel report", async () => {
